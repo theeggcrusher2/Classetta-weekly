@@ -27,3 +27,9 @@ include = ["macrt*", "disktracker*", "platterdex*"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests"]
+# Importlib mode gives same-basename test modules in different suites
+# (tests/test_resources.py, platterdex/tests/test_resources.py, ...)
+# distinct identities, so `pytest tests disktracker/tests
+# platterdex/tests` collects as one run instead of failing with
+# "import file mismatch".
+addopts = "--import-mode=importlib"
