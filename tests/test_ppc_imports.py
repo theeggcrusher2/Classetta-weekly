@@ -3,11 +3,25 @@
 import struct
 from types import SimpleNamespace
 
+from macrt.m68k import sound_manager as sm
 from macrt.pef import PefImportedSymbol
-from macrt.ppc.imports import (DATA_SYMBOL_SIZE, ImportInfo, _find_symbol,
-                               _load_cppc_fragment, _te_update,
-                               build_import_space, dispatch_import,
-                               import_space_size)
+from macrt.ppc.imports import (DATA_SYMBOL_SIZE, ImportInfo, _ae_create_desc,
+                               _ae_install_event_handler, _ae_put_param_ptr,
+                               _ae_send, _call_universal_proc,
+                               _count_m_items, _deref_function_descriptor,
+                               _find_symbol, _fs_make_fsspec,
+                               _get_device_list, _get_next_device,
+                               _h_get_vol, _insert_menu,
+                               _load_cppc_fragment, _menu_from_handle,
+                               _new_handle, _new_handle_clear, _new_ptr,
+                               _new_routine_descriptor, _point_value,
+                               _ppc_spec, _snd_channel_status,
+                               _snd_dispose_channel, _snd_new_channel,
+                               _snd_play, _te_get_text, _te_update,
+                               _test_device_attribute, build_import_space,
+                               dispatch_import, import_space_size,
+                               parse_routine_descriptor_entry)
+from macrt.toolbox.types import Point
 
 
 class _Mem:
@@ -124,6 +138,18 @@ class _ByteMem:
     def r32(self, addr):
         return struct.unpack_from(">I", self.b, addr)[0]
 
+    def w16(self, addr, value):
+        struct.pack_into(">H", self.b, addr, value & 0xFFFF)
+
+    def r16(self, addr):
+        return struct.unpack_from(">H", self.b, addr)[0]
+
+    def w8(self, addr, value):
+        self.b[addr] = value & 0xFF
+
+    def r8(self, addr):
+        return self.b[addr]
+
     def read(self, addr, n):
         return bytes(self.b[addr:addr + n])
 
@@ -219,3 +245,375 @@ def test_te_update_passes_rect_then_handle(monkeypatch):
     cpu = _Cpu({3: 0x388AB4, 4: 0x1AAAD0})
     assert _te_update(t, cpu) == 0
     assert seen == [(0x388AB4, 0x1AAAD0)]
+
+
+def test_te_get_text_delegates_to_the_68k_glue(monkeypatch):
+    """TEGetText(te) -> handle (BSNG reads each field through it before
+    a plugin call): the PPC handler delegates with r3 and masks the
+    handle to 32 bits."""
+    import macrt.m68k.glue_textedit as glue
+    seen = []
+    monkeypatch.setattr(glue, "TEGetText",
+                        lambda t, h: seen.append(h) or 0x100000002)
+    t = SimpleNamespace(mem=_Mem(), process=SimpleNamespace())
+    assert _te_get_text(t, _Cpu({3: 0x1AAAD0})) == 2
+    assert seen == [0x1AAAD0]
+
+
+def test_a_point_by_value_is_unpacked_from_its_register():
+    """A Point in a register packs v in the high half, h in the low,
+    signed in both: reading it as a pointer sent BSNG's PPC host into
+    FindWindow at a garbage address."""
+    assert _point_value(_Cpu({3: 0xFFFE0003})) == Point(-2, 3)
+    assert _point_value(_Cpu({4: 0x000AFFFB}), 2) == Point(10, -5)
+
+
+class _AllocHeap:
+    def __init__(self, result, error):
+        self.result, self.error, self.calls = result, error, []
+
+    def new_handle(self, size, clear=False):
+        self.calls.append(("handle", size, clear))
+        return self.result
+
+    def new_ptr(self, size, clear=False):
+        self.calls.append(("ptr", size, clear))
+        return self.result
+
+
+def test_alloc_publishes_the_heap_error_to_memerr():
+    """NewHandle/NewPtr (and the Clear variants) publish heap.error to
+    MemErr, success included: BSNG tested MemError after a successful
+    allocation and bailed on a stale -108 nothing had cleared."""
+    for fn, kind, clear in ((_new_handle, "handle", False),
+                            (_new_ptr, "ptr", False),
+                            (_new_handle_clear, "handle", True)):
+        errors = []
+        heap = _AllocHeap(0x12340, 0)
+        t = SimpleNamespace(process=SimpleNamespace(heap=heap),
+                            set_mem_err=errors.append)
+        assert fn(t, _Cpu({3: 64})) == 0x12340
+        assert heap.calls == [(kind, 64, clear)]
+        assert errors == [0]                    # success clears a stale error
+        errors = []
+        heap = _AllocHeap(0, -108)
+        t = SimpleNamespace(process=SimpleNamespace(heap=heap),
+                            set_mem_err=errors.append)
+        assert fn(t, _Cpu({3: 64})) == 0
+        assert errors == [-108]
+
+
+def test_h_get_vol_writes_name_vrefnum_and_dirid():
+    """HGetVol(volName, vRefNum*, dirID*) -> OSErr: all three outputs,
+    the name as a Str255."""
+    mem = _ByteMem()
+    vol = SimpleNamespace(name="Macintosh HD")
+    t = SimpleNamespace(mem=mem, process=SimpleNamespace(
+        files=SimpleNamespace(get_vol=lambda: (vol, -3, 0x12345))))
+    cpu = _Cpu({3: 0x1000, 4: 0x1100, 5: 0x1104})
+    assert _h_get_vol(t, cpu) == 0
+    assert mem.r8(0x1000) == 12
+    assert mem.read(0x1001, 12) == b"Macintosh HD"
+    assert mem.r16(0x1100) == 0xFFFD            # vRefNum -3
+    assert mem.r32(0x1104) == 0x12345
+
+
+def _menu_t(menu_fn=None, menus=()):
+    tb = SimpleNamespace(inserted=[], handles=[])
+    tb.InsertMenu = lambda rec, before: tb.inserted.append((rec, before))
+    tb.GetMHandle = lambda i: tb.handles.append(i) or "by-id"
+    tb.CountMItems = lambda rec: 7
+    t = SimpleNamespace(tb=tb, process=SimpleNamespace(menus=list(menus)))
+    if menu_fn is not None:
+        t.menu = menu_fn
+    return t, tb
+
+
+def test_menu_from_handle_never_raises_without_a_runner_menu():
+    """Test doubles have no Runner.menu and a raising one mustn't fault
+    the dispatch: both give None. Handle 0 never reaches it."""
+    t, _tb = _menu_t()
+    assert _menu_from_handle(t, 0x8310C) is None
+    def boom(handle):
+        raise RuntimeError("no such handle")
+    t, _tb = _menu_t(boom)
+    assert _menu_from_handle(t, 0x8310C) is None
+    calls = []
+    t, _tb = _menu_t(lambda h: calls.append(h) or "rec")
+    assert _menu_from_handle(t, 0) is None and calls == []
+    assert _menu_from_handle(t, 0x8310C) == "rec" and calls == [0x8310C]
+
+
+def test_insert_menu_uses_the_handle_for_an_uninserted_menu():
+    """InsertMenu(menuHandle, beforeID): a GetMenu menu is in no list
+    yet, so the record is built from its handle; the by-ID lookup is
+    only the fallback when there is no Runner.menu."""
+    t, tb = _menu_t(lambda h: "rec")
+    assert _insert_menu(t, _Cpu({3: 0x8310C, 4: 0})) == 0
+    assert tb.inserted == [("rec", 0)] and tb.handles == []
+    t, tb = _menu_t()
+    assert _insert_menu(t, _Cpu({3: 0x8310C, 4: 129})) == 0
+    assert tb.handles == [129]                  # beforeID fell back as the ID
+    assert tb.inserted == [("by-id", 129)]
+
+
+def test_count_m_items_finds_an_uninserted_menu_by_its_handle():
+    """CountMItems takes the handle: an uninserted GetMenu menu counts
+    through the record built from it, not the process menu list."""
+    t, _tb = _menu_t(lambda h: "rec")
+    assert _count_m_items(t, _Cpu({3: 0x8310C})) == 7
+
+
+def test_ppc_spec_unpacks_the_packed_fsspec_layout():
+    """A PPC FSSpec is packed: short vRefNum at +0, long parID at +2,
+    Str63 name at +6 (the long/long layout garbled parID to
+    $FFFE0000 and failed BSNG's PBGetCatInfo with dirNFErr)."""
+    mem = _ByteMem()
+    spec = 0x1000
+    mem.w16(spec, 0xFFFD)
+    mem.w32(spec + 2, 0x2002A)
+    mem.w8(spec + 6, 6)
+    mem.write(spec + 7, b"Report")
+    t = SimpleNamespace(mem=mem,
+                        str255=lambda p: mem.read(p + 1, mem.r8(p)).decode("mac_roman"))
+    assert _ppc_spec(t, spec) == (-3, 0x2002A, "Report")
+
+
+def test_fsmake_fsspec_writes_the_packed_layout():
+    """FSMakeFSSpec(vRefNum, dirID, name, spec*) fills the packed spec:
+    vRefNum short, parID long, the found node's name as Str63."""
+    mem = _ByteMem()
+    vol = SimpleNamespace(vref=-3)
+    d = SimpleNamespace(cnid=77, child=lambda name: SimpleNamespace(name="Report"))
+    files = SimpleNamespace(resolve=lambda v, i, p: (vol, d, "report"))
+    def set_str255(p, s):
+        mem.w8(p, len(s))
+        mem.write(p + 1, s.encode("mac_roman"))
+    t = SimpleNamespace(mem=mem, process=SimpleNamespace(files=files),
+                        set_str255=set_str255)
+    cpu = _Cpu({3: -3 & 0xFFFFFFFF, 4: 16, 5: 0, 6: 0x1000})
+    assert _fs_make_fsspec(t, cpu) == 0
+    assert mem.r16(0x1000) == 0xFFFD
+    assert mem.r32(0x1002) == 77
+    assert mem.r8(0x1006) == 6 and mem.read(0x1007, 6) == b"Report"
+
+
+def _desc_runner():
+    mem = _ByteMem()
+    proc = SimpleNamespace(heap=_Heap(), ppc_toc_base=0x5000)
+    return SimpleNamespace(mem=mem, process=proc), mem
+
+
+def test_a_function_descriptor_pair_is_dereferenced_by_its_toc():
+    """A ProcPtr to a fragment's [code, toc] pair counts only when the
+    TOC word is the fragment's anchor and the code word is aligned,
+    elsewhere: a function's own second instruction equalling that
+    address is not a plausible accident, a misaligned word is."""
+    t, mem = _desc_runner()
+    def pair(at, code, toc):
+        mem.w32(at, code)
+        mem.w32(at + 4, toc)
+    pair(0x10000, 0x20040, 0x5000)
+    assert _deref_function_descriptor(t, 0x10000) == (0x20040, 0x5000)
+    pair(0x10008, 0x20040, 0x6000)              # another fragment's TOC
+    assert _deref_function_descriptor(t, 0x10008) is None
+    pair(0x10010, 0x10010, 0x5000)              # the pair pointing at itself
+    assert _deref_function_descriptor(t, 0x10010) is None
+    pair(0x10018, 0x20041, 0x5000)              # unaligned code
+    assert _deref_function_descriptor(t, 0x10018) is None
+    assert _deref_function_descriptor(t, 0) is None
+    # An explicit hint beats the process anchor (a descriptor's TOC).
+    pair(0x10020, 0x20040, 0x6000)
+    assert _deref_function_descriptor(t, 0x10020, 0x6000) == (0x20040, 0x6000)
+
+
+def test_new_routine_descriptor_dereferences_a_procptr_pair():
+    """NewRoutineDescriptor(proc, ...) where proc points at the
+    fragment's own [code, toc] pair: the UPP's code word is the real
+    code, its TOC the anchor's, ISA word 2 at +8. A plain code address
+    passes through with the process TOC."""
+    t, mem = _desc_runner()
+    mem.w32(0x8000, 0x20040)
+    mem.w32(0x8004, 0x5000)
+    p = _new_routine_descriptor(t, _Cpu({3: 0x8000}))
+    assert p == 0x10000
+    assert mem.r32(p) == 0x20040 and mem.r32(p + 4) == 0x5000
+    assert mem.r16(p + 8) == 2                  # macrt's own ISA marker
+    p = _new_routine_descriptor(t, _Cpu({3: 0x21000}))
+    assert mem.r32(p) == 0x21000 and mem.r32(p + 4) == 0x5000
+
+
+def test_parse_routine_descriptor_entry_reads_macrts_own_layout():
+    """A descriptor macrt made ([code, toc, ISA=2, 0]) parses back to
+    its code and TOC; a bare [code, toc] pair passed straight through
+    parses to the pair's own words."""
+    t, mem = _desc_runner()
+    mem.w32(0x9000, 0x20040)
+    mem.w32(0x9004, 0x6000)
+    mem.w16(0x9008, 2)
+    assert parse_routine_descriptor_entry(t, 0x9000) == (0x20040, 0x6000)
+    mem.w32(0xA000, 0x20040)
+    mem.w32(0xA004, 0x5000)
+    assert parse_routine_descriptor_entry(t, 0xA000) == (0x20040, 0x5000)
+    assert parse_routine_descriptor_entry(t, 0) == (0, 0)
+
+
+def test_device_list_calls_delegate_to_the_real_device_list(monkeypatch):
+    """GetDeviceList/GetNextDevice/TestDeviceAttribute walk glue_color's
+    real device list (the old stub handed out a fresh dummy handle per
+    call, so BSNG's walk never terminated); the attribute is signed."""
+    import macrt.m68k.glue_color as glue
+    seen = []
+    monkeypatch.setattr(glue, "GetDeviceList",
+                        lambda t: seen.append(("list",)) or 0xABC0)
+    monkeypatch.setattr(glue, "GetNextDevice",
+                        lambda t, d: seen.append(("next", d)) or d + 1)
+    monkeypatch.setattr(glue, "TestDeviceAttribute",
+                        lambda t, d, a: seen.append(("attr", d, a)) or True)
+    t = SimpleNamespace(mem=_Mem(), process=SimpleNamespace())
+    assert _get_device_list(t, _Cpu({})) == 0xABC0
+    assert _get_next_device(t, _Cpu({3: 0xABC0})) == 0xABC1
+    assert _test_device_attribute(t, _Cpu({3: 0xABC0, 4: 0xFFFF})) == 1
+    assert seen == [("list",), ("next", 0xABC0), ("attr", 0xABC0, -1)]
+
+
+class _SoundHeap(_Heap):
+    def __init__(self):
+        super().__init__()
+        self.disposed = []
+
+    def dispose_ptr(self, p):
+        self.disposed.append(p)
+
+
+def _ppc_only_sound_t():
+    mem = _ByteMem()
+    mem.system = SimpleNamespace(addr_mask=0xFFFFFFFF)
+    heap = _SoundHeap()
+    t = SimpleNamespace(mem=mem, process=SimpleNamespace(heap=heap),
+                        w32=mem.w32)
+    return t, mem, heap
+
+
+def test_ppc_only_sound_calls_succeed_silently_without_a_machine(monkeypatch):
+    """A PPC-only run has no 68k Machine for the Sound Manager glue:
+    SndNewChannel allocates the record the guest expects (queue length
+    and its callback UPP stored), SndPlay is a silent noErr, and
+    neither reaches the 68k glue."""
+    import macrt.m68k.glue_sound as glue
+    def boom(*a):
+        raise AssertionError("68k sound glue reached on a PPC-only run")
+    monkeypatch.setattr(glue, "SndNewChannel", boom)
+    monkeypatch.setattr(glue, "SndPlay", boom)
+    t, mem, heap = _ppc_only_sound_t()
+    chan_p = 0x2000
+    cpu = _Cpu({3: chan_p, 6: 0xDEAD})          # channel**, ..., user UPP
+    assert _snd_new_channel(t, cpu) == 0
+    chan = mem.r32(chan_p)
+    assert chan
+    assert mem.r16(chan + sm.QLENGTH) == sm.STD_QLENGTH
+    assert mem.r32(chan + sm.CALLBACK) == 0xDEAD
+    assert _snd_play(t, _Cpu({3: chan, 4: 0x9999, 5: 1})) == 0
+    # A channel already handed in is only given its callback.
+    assert _snd_new_channel(t, cpu) == 0
+    assert mem.r32(chan_p) == chan
+
+
+def test_ppc_only_channel_status_and_dispose(monkeypatch):
+    """ChannelStatus on no channel is badChannel (-205); on one, an
+    all-zero (idle) status of the asked length. Dispose frees the
+    record NewChannel made, nulls the handle, and is badChannel on a
+    null handle pointer."""
+    import macrt.m68k.glue_sound as glue
+    monkeypatch.setattr(glue, "SndChannelStatus",
+                        lambda *a: (_ for _ in ()).throw(AssertionError))
+    monkeypatch.setattr(glue, "SndDisposeChannel",
+                        lambda *a: (_ for _ in ()).throw(AssertionError))
+    t, mem, heap = _ppc_only_sound_t()
+    assert _snd_channel_status(t, _Cpu({3: 0, 5: 0x3000})) == (-205) & 0xFFFF
+    mem.write(0x3000, b"\xFF" * 24)
+    assert _snd_channel_status(t, _Cpu({3: 0x4000, 4: 24, 5: 0x3000})) == 0
+    assert mem.read(0x3000, 24) == bytes(24)
+    chan_p = 0x2000
+    mem.w32(chan_p, 0x4000)
+    assert _snd_dispose_channel(t, _Cpu({3: chan_p, 4: 1})) == 0
+    assert heap.disposed == [0x4000] and mem.r32(chan_p) == 0
+    assert _snd_dispose_channel(t, _Cpu({3: 0})) == (-205) & 0xFFFF
+
+
+def test_ae_create_desc_delegates_with_a_signed_size(monkeypatch):
+    """AECreateDesc(type, ptr, size, result): the size is signed and
+    the OSErr comes back masked to a word, as every AE handler does."""
+    import macrt.m68k.glue_aevents as glue
+    seen = []
+    monkeypatch.setattr(glue, "AECreateDesc",
+                        lambda t, ty, p, size, out: seen.append((ty, p, size, out)) or -50)
+    t = SimpleNamespace(mem=_Mem(), process=SimpleNamespace())
+    cpu = _Cpu({3: 0x7473706E, 4: 0x9000, 5: 0xFFFFFFFF, 6: 0x9100})
+    assert _ae_create_desc(t, cpu) == (-50) & 0xFFFF
+    assert seen == [(0x7473706E, 0x9000, -1, 0x9100)]
+
+
+def test_ae_put_param_ptr_and_install_handler_delegate(monkeypatch):
+    """AEPutParamPtr forwards five arguments with a signed length;
+    AEInstallEventHandler turns its last argument into a Boolean from
+    the low byte, the UPP going through as the routine descriptor."""
+    import macrt.m68k.glue_aevents as glue
+    seen = []
+    monkeypatch.setattr(glue, "AEPutParamPtr",
+                        lambda t, *a: seen.append(("put", a)) or 0)
+    monkeypatch.setattr(glue, "AEInstallEventHandler",
+                        lambda t, *a: seen.append(("install", a)) or 0)
+    t = SimpleNamespace(mem=_Mem(), process=SimpleNamespace())
+    cpu = _Cpu({3: 0x1000, 4: 0x2000, 5: 0x74797065, 6: 0x9000, 7: 0xFFFFFF80})
+    assert _ae_put_param_ptr(t, cpu) == 0
+    assert seen == [("put", (0x1000, 0x2000, 0x74797065, 0x9000, -128))]
+    cpu = _Cpu({3: 0x61737370, 4: 0x6170706C, 5: 0xA000, 6: 0x1234, 7: 0x1FF})
+    assert _ae_install_event_handler(t, cpu) == 0
+    assert seen[-1] == ("install", (0x61737370, 0x6170706C, 0xA000, 0x1234, True))
+
+
+def test_ae_send_delegates_all_seven_arguments(monkeypatch):
+    """AESend forwards its seven arguments in order, the idle and
+    reply-handler UPPs included."""
+    import macrt.m68k.glue_aevents as glue
+    seen = []
+    monkeypatch.setattr(glue, "AESend",
+                        lambda t, *a: seen.append(a) or 0)
+    t = SimpleNamespace(mem=_Mem(), process=SimpleNamespace())
+    cpu = _Cpu({3 + i: 0x100 * (i + 1) for i in range(7)})
+    assert _ae_send(t, cpu) == 0
+    assert seen == [(0x100, 0x200, 0x300, 0x400, 0x500, 0x600, 0x700)]
+
+
+def test_call_universal_proc_passes_r5_on_to_the_routine(monkeypatch):
+    """CallUniversalProc(UPP, procInfo, ...): the routine's own
+    arguments are r5..., passed on as the first four in r3..r6 of the
+    nested call, the entry and TOC from the UPP's descriptor."""
+    import macrt.ppc.imports as ppc
+    seen = []
+    monkeypatch.setattr(ppc, "call_ppc_routine",
+                        lambda t, cpu, entry, toc, args: seen.append((entry, toc, list(args))) or 0x777)
+    mem = _ByteMem()
+    t = SimpleNamespace(mem=mem, process=SimpleNamespace(
+        ppc_toc_base=0x5000, ppc_stub_map={}))
+    cpu = _Cpu({3: 0x20000, 4: 0xC5, 5: 0xAA, 6: 0xBB, 7: 0xCC, 8: 0xDD, 9: 0xEE})
+    assert _call_universal_proc(t, cpu) == 0x777
+    assert seen == [(0x20000, 0x5000, [0xAA, 0xBB, 0xCC, 0xDD])]
+
+
+def test_call_universal_proc_falls_back_to_the_stack_arguments(monkeypatch):
+    """With every register argument zero, the routine's arguments are
+    its stack copies at SP+8 (the stack-routine convention), in order."""
+    import macrt.ppc.imports as ppc
+    seen = []
+    monkeypatch.setattr(ppc, "call_ppc_routine",
+                        lambda t, cpu, entry, toc, args: seen.append(list(args)) or 0)
+    mem = _ByteMem()
+    sp = 0x8000
+    for i, v in enumerate((0x11, 0x22, 0x33, 0x44)):
+        mem.w32(sp + 8 + 4 * i, v)
+    t = SimpleNamespace(mem=mem, process=SimpleNamespace(
+        ppc_toc_base=0x5000, ppc_stub_map={}))
+    assert _call_universal_proc(t, _Cpu({3: 0x20000, 1: sp})) == 0
+    assert seen == [[0x11, 0x22, 0x33, 0x44]]
