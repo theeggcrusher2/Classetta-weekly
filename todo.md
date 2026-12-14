@@ -167,20 +167,27 @@ themselves are third-party and are not committed here.
 
 - [ ] **PPC `FindSymbol` cannot synthesize data symbols.** RealPlayer
   G2 looks up `__gSLMGlobal`, a global struct in its SLMGlobal
-  fragment, and dispatches methods through fields at +0x10/+0x74. A
+  fragment, and dispatches methods through nested fields. A
   synthesized callable descriptor read as that struct faults;
   returning `fnfErr` makes it branch through the unwritten symbol
   instead (PC 4). Either way it cannot initialise without the
-  fragment's own global. Sample: RealPlayer G2 (MacAddict_037).
+  fragment's own global. Sample: RealPlayer G2 (MacAddict_037,
+  now available under the magazine-disks collection).
   Mitigated in `_find_symbol`: a `__`-prefixed name with no handler
   now resolves to synthesized storage (`_dynamic_data_symbol_addr`):
-  a 4096-byte heap block, cached per name, whose every word holds one
-  generic routine descriptor whose by-name dispatch returns 0 — so
-  method fields at +0x10/+0x74 call clean no-ops instead of branching
-  through null, and plain reads/writes land in guest RAM. It is not
-  the fragment's own global (its real contents are not invented), so
-  RealPlayer still cannot initialise its SLMGlobal semantics; the
-  RealPlayer sample was not available to retest. Tests in
+  heap blocks cached per name where the returned storage's words
+  point at one descriptor block holding `[method stub, toc]` at
+  +0/+4 and its own address everywhere else, and the stub block
+  holds the sc trap at +0 and the descriptor address elsewhere —
+  one shape serving both of the guest's call patterns (a three-hop
+  chain ending in a descriptor, and a field used as the descriptor
+  directly), so method calls are clean no-op returns and plain
+  reads/writes land in guest RAM. Re-tested against the sample:
+  RealPlayer now passes the SLMGlobal lookup and several method
+  dispatches, but the fragment's init routine never ran, so its
+  out-parameters stay null and it eventually branches through a
+  null descriptor field. It is not the fragment's own global (its
+  real contents are not invented). Tests in
   `tests/test_ppc_imports.py`.
 
 ## Task list
