@@ -157,9 +157,11 @@ themselves are third-party and are not committed here.
   FSSpec-creates its registration file in the Preferences folder,
   but the four imports returned 0 without creating or opening
   anything, so the following `FSWrite`s hit refNum 0 and failed.
-  The handlers parse the PPC FSSpec layout (long vRefNum, long
-  parID, Str63 name — not the 68k glue's packed layout) and call
-  the Files layer directly; `FSpOpenRF` is included for symmetry.
+  The handlers parse the PPC FSSpec layout (short vRefNum, long
+  parID, Str63 name at +6 — the packed layout the 68k glue uses;
+  the long/long layout garbled parID and failed every PBGetCatInfo
+  BSNG's PPC host built from a spec) and call the Files layer
+  directly; `FSpOpenRF` is included for symmetry.
   GIFmation now writes its registration file and runs in Demo Mode
   (3-frame animation limit), the correct unregistered behaviour.
 
@@ -386,7 +388,7 @@ Robustness improvements identified by comparing macrt with ROMAW
   header/pattern unpack/relocation program. PEF loads into one heap block
   of the app's partition; import space with per-import stub + descriptor;
   stub `sc` interception in `_run_ppc`; `dispatch_import` re-raises
-  `ProcessKilled`; `BuildImportSpace`; `HANDLERS` 244 entries (commit
+  `ProcessKilled`; `BuildImportSpace`; `HANDLERS` 427 entries (commit
   `macrt/ppc/imports.py`). PPC model `mmu_32_bit=True`; world switch in
   `_run_ppc`; PPC handlers use `t.process.world.r32/w32`; `SetApplLimit`
   clamps to stack; `MaxApplZone` = `heap.grow(limit)`.
@@ -411,7 +413,11 @@ Robustness improvements identified by comparing macrt with ROMAW
     prefix/version/seed and invoking CalcHit (Return or mouse) yields
     a serial (e.g. `ANW801R77000000-100-117` for seed 12345).
     `TEUpdate`'s PPC handler had its arguments swapped (rect treated
-    as handle), so TE fields never drew text; fixed. DiskTracker
+    as handle), so TE fields never drew text; fixed. Re-verified on
+    current HEAD: the panel renders with all three plugins listed and
+    Return-key CalcHit produces a serial (`ANW801R7000000-100-117` at
+    the default seed, no unimplemented imports); the other four
+    survey volumes above are no longer on disk to re-run. DiskTracker
     2.x.x (siddhartha) also executes end to end this way (Init fills
     Name/Code, Calculate on an edited name regenerates the code,
     Random generates a pair), but only under survey `--model ppc`:
