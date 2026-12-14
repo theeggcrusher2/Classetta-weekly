@@ -874,22 +874,27 @@ def _make_itable(t, cpu):
     return 0
 
 
-def _dynamic_symbol_addr(t, name):
-    """A synthesized stub + descriptor for a symbol an app looks up at
+def _dynamic_symbol_entry(t, name):
+    """(stub, descriptor) for a synthesized symbol an app looks up at
     runtime (FindSymbol), allocated in the app heap and registered in
-    the stub map, so calling through the descriptor runs the same
-    by-name dispatch as a statically bound import."""
+    the stub map, so calling through either runs the same by-name
+    dispatch as a statically bound import.  (0, 0) when there is no
+    stub map or heap room."""
     stub_map = getattr(t.process, "ppc_stub_map", None)
     if stub_map is None:
-        return 0
+        return 0, 0
     cache = getattr(t.process, "ppc_dynamic_symbols", None)
     if cache is None:
         cache = t.process.ppc_dynamic_symbols = {}
     if name in cache:
-        return cache[name]
+        descriptor_addr = cache[name]
+        for info in stub_map.values():
+            if info.descriptor_addr == descriptor_addr:
+                return info.stub_addr, descriptor_addr
+        return 0, descriptor_addr
     block = t.process.heap.new_ptr(32, clear=True)
     if not block:
-        return 0
+        return 0, 0
     stub_addr = block
     descriptor_addr = block + 16
     t.mem.w32(stub_addr, SC_INSTRUCTION)
@@ -899,7 +904,13 @@ def _dynamic_symbol_addr(t, name):
                                      stub_addr=stub_addr,
                                      descriptor_addr=descriptor_addr)
     cache[name] = descriptor_addr
-    return descriptor_addr
+    return stub_addr, descriptor_addr
+
+
+def _dynamic_symbol_addr(t, name):
+    """The descriptor for a synthesized FindSymbol symbol: callers
+    that load a function pointer dereference [code, toc] from it."""
+    return _dynamic_symbol_entry(t, name)[1]
 
 
 def _get_shared_library(t, cpu):
@@ -920,30 +931,55 @@ def _get_shared_library(t, cpu):
 
 def _dynamic_data_symbol_addr(t, name):
     """A synthesized data symbol (FindSymbol for a global the fragment
-    would have provided): a zeroed block in the app heap, cached per
-    name, whose words all hold one generic routine descriptor -- a
-    stub whose by-name dispatch returns 0.  RealPlayer G2 looks up
-    __gSLMGlobal and dispatches methods through its fields (+0x10,
-    +0x74): with no block at all it branched through an unwritten
-    out-pointer and died at PC 4; with a zeroed block it would branch
-    through a null field.  Stub descriptors in every word turn those
-    dispatches into clean no-op returns, and plain reads/writes of
-    the struct land in real guest RAM.  It is not the fragment's own
-    global -- nothing here invents its real contents -- but the app
-    can initialise and use the storage."""
+    would have provided): heap blocks cached per name, shaped like
+    the nested struct the guest was compiled against.  RealPlayer G2
+    looks up __gSLMGlobal, keeps its first word as an object pointer,
+    and calls methods through it two ways: a three-hop chain
+    *(obj+0x10) -> *that -> *(that+0x74) ending in a [code, toc]
+    descriptor a Mixed Mode trampoline branches through, and a
+    fallback *(obj+0x88) used as that descriptor directly.  With no
+    block at all it branched through an unwritten out-pointer and
+    died at PC 4; a plain layered template satisfied the chain but
+    made the fallback branch into descriptor data.  So one
+    descriptor block serves both shapes: it holds [method stub, toc]
+    at +0/+4 and its own address in every other word, the method
+    stub block holds the sc trap at +0 and the descriptor address
+    everywhere else, and the returned storage's words all point at
+    the descriptor block.  Every hop of either pattern lands in real
+    guest RAM and ends at the generic method stub, whose by-name
+    dispatch returns 0; plain reads/writes land in RAM too.  It is
+    not the fragment's own global -- nothing here invents its real
+    contents -- but the app can initialise and use the storage, and
+    its compiled access patterns resolve."""
     cache = getattr(t.process, "ppc_dynamic_data_symbols", None)
     if cache is None:
         cache = t.process.ppc_dynamic_data_symbols = {}
     if name in cache:
         return cache[name]
-    method = _dynamic_symbol_addr(t, name + "#method")
-    if not method:
+    stub_map = getattr(t.process, "ppc_stub_map", None)
+    if stub_map is None:
         return 0
-    block = t.process.heap.new_ptr(4096, clear=True)
+    stub_block = t.process.heap.new_ptr(4096, clear=True)
+    descriptor = t.process.heap.new_ptr(4096, clear=True) if stub_block else 0
+    block = t.process.heap.new_ptr(4096, clear=True) if descriptor else 0
     if not block:
         return 0
+    t.mem.w32(stub_block, SC_INSTRUCTION)
+    t.mem.w32(descriptor, stub_block)
+    t.mem.w32(descriptor + 4, t.process.ppc_toc_base or 0)
+    for at in range(stub_block + 4, stub_block + 4096, 4):
+        t.mem.w32(at, descriptor)
+    for at in range(descriptor + 8, descriptor + 4096, 4):
+        t.mem.w32(at, descriptor)
     for at in range(block, block + 4096, 4):
-        t.mem.w32(at, method)
+        t.mem.w32(at, descriptor)
+    stub_map[stub_block] = ImportInfo(-2, "", name + "#method", 2, False,
+                                      stub_addr=stub_block,
+                                      descriptor_addr=descriptor)
+    symbols = getattr(t.process, "ppc_dynamic_symbols", None)
+    if symbols is None:
+        symbols = t.process.ppc_dynamic_symbols = {}
+    symbols[name + "#method"] = descriptor
     cache[name] = block
     return block
 

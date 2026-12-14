@@ -62,22 +62,28 @@ def _runner(name="__gSLMGlobal"):
 
 
 def test_find_symbol_hands_back_storage_for_a_data_symbol():
-    """RealPlayer G2 looks up __gSLMGlobal and dispatches methods
-    through its fields (+0x10, +0x74): failing the lookup left it
-    branching through an unwritten out-pointer (PC 4).  It gets a
-    heap block whose words are all one stub descriptor, so those
-    dispatches are clean no-op returns and plain writes land in RAM."""
+    """RealPlayer G2 looks up __gSLMGlobal, keeps its first word as
+    an object pointer, and calls methods through it two ways: the
+    chain *(obj+0x10) -> *that -> *(that+0x74) ending in a [code,
+    toc] descriptor, and a fallback *(obj+0x88) used as that
+    descriptor directly.  Failing the lookup left it branching
+    through an unwritten out-pointer (PC 4).  One descriptor block
+    serves both shapes, so every hop lands in RAM and ends at the
+    generic method stub: a clean no-op return."""
     t, cpu, mem, proc = _runner()
     assert _find_symbol(t, cpu) == 0
     block = mem.r32(0x3000)
     assert block
-    method = mem.r32(block)
-    assert method and mem.r32(block + 0x10) == method
-    assert mem.r32(block + 0x74) == method
-    assert mem.r32(block + 4092) == method
-    # Calling through a field's descriptor dispatches by name: unknown
-    # method names return 0 rather than faulting.
-    stub = mem.r32(method)
+    obj = mem.r32(block)                        # first word: the object
+    field = mem.r32(obj + 0x10)                 # *(obj+0x10)
+    vtable = mem.r32(field)                     # *field
+    descriptor = mem.r32(vtable + 0x74)         # *(vtable+0x74)
+    assert descriptor and mem.r32(descriptor + 4) == 0x5000
+    stub = mem.r32(descriptor)
+    assert mem.r32(stub) == 0x44000002          # sc, level 0
+    # The fallback shape: *(obj+0x88) is itself the descriptor.
+    fallback = mem.r32(obj + 0x88)
+    assert mem.r32(fallback) == stub
     info = proc.ppc_stub_map[stub]
     assert info.name == "__gSLMGlobal#method"
     assert dispatch_import(t, cpu, info) == 0
