@@ -1137,7 +1137,8 @@ class System:
         for e in fork.entries:
             if (e.type not in (b"dcmp", b"fld#", b"itl2", b"snd ", b"FKEY", b"INIT")
                     and not (e.id in CONTROL_PANEL_IDS and e.type not in APPLE_SYSTEM_TYPES)
-                    or e.attrs & resCompressed or self.sys_map.find(e.type, e.id) is not None):
+                    or (e.attrs & resCompressed and e.type not in (b"FKEY", b"INIT"))
+                    or self.sys_map.find(e.type, e.id) is not None):
                 continue
             data = fork.raw(e)
             if e.type == b"snd ":

@@ -1100,6 +1100,7 @@ class Runner:
         self.process.resources.get_hook = (
             lambda rtype, rid, one: glue_resources.get_resource(self, rtype, rid, one))
         self.process.resources.decompressor = lambda data: decompressors.expand(self, data)
+        self.system.resources.decompressor = lambda data: decompressors.expand(self, data)
         return entry
 
     def _documents(self) -> list[tuple[int, File]]:

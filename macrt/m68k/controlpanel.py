@@ -48,14 +48,14 @@ import logging
 import struct
 from collections import deque
 
-from ..resfork import open_fork, resCompressed
+from ..resfork import COMPRESSED_TAG, open_fork
 from ..toolbox import constants as k
 from ..toolbox import lowmem
 from ..toolbox.memmgr import LOCKED, RESOURCE
 from ..toolbox.quickdraw import QD_GLOBALS_SIZE, QD_GRAY
 from ..toolbox.system import APP_PARAMS, TrapPatch
 from ..toolbox.types import Rect
-from . import dispatch, glue_desk, glue_dialogs, glue_os
+from . import decompressors, dispatch, glue_desk, glue_dialogs, glue_os
 from .runtime import SystemError68k
 from .segload import ENTRY, Layout
 
@@ -100,32 +100,40 @@ def run_boot_inits(t) -> None:
         if system.boot_inits_done:
             return
         system.boot_inits_done = True
-    jobs: list[tuple[str, bytes]] = []
+    jobs: list[tuple[str, bytes, bytes | None]] = []
     for e in sorted(system.sys_map.entries(b"INIT"), key=lambda e: e.id):
         data = system.resources.peek("INIT", e.id)
         if data:
-            jobs.append((f"the System file's INIT {e.id}", data))
+            jobs.append((f"the System file's INIT {e.id}", data, None))
     folder = system.files.system_folder
     ext = folder.child("Extensions") if folder is not None else None
     if ext is not None:
         for node in ext.items():
             if node.is_dir or node.type != b"INIT":
                 continue
+            raw_fork = bytes(node.fork(True))
             try:
-                fork = open_fork(bytes(node.fork(True)))
+                fork = open_fork(raw_fork)
             except Exception as e:                        # noqa: BLE001 - one bad file stops no startup
                 log.warning("%s: its resources can't be read (%s); going on without it",
                             node.name, e)
                 continue
-            for e in sorted((e for e in fork.entries
-                             if e.type == b"INIT" and not e.attrs & resCompressed),
+            for e in sorted((e for e in fork.entries if e.type == b"INIT"),
                             key=lambda e: e.id):
-                jobs.append((f"{node.name}'s INIT {e.id}", fork.raw(e)))
+                jobs.append((f"{node.name}'s INIT {e.id}", fork.raw(e), raw_fork))
     if not jobs:
         return
     mem = t.mem
     a5 = t.process.partition.a5
-    for label, data in jobs:
+    for label, data, fork in jobs:
+        if data[:4] == COMPRESSED_TAG:
+            # Compressed as System 7.5's are: expand it by its 'dcmp',
+            # the extension file's own if it has one, else the System's.
+            expanded = decompressors.expand(t, data, fork) or decompressors.expand(t, data)
+            if expanded is None:
+                log.warning("%s: its 'dcmp' can't expand it; going on without it", label)
+                continue
+            data = expanded
         h = system.sys_heap.new_handle_with(data)
         if not h:
             log.warning("%s: no room in the system heap for its INIT; going on without it",

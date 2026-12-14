@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import logging
 
+from ..resfork import COMPRESSED_TAG
 from ..toolbox import constants as k
 from ..toolbox import lowmem
 from ..toolbox.events import MODIFIER_KEYS, tick_count, to_next_tick
+from ..toolbox.memmgr import LOCKED, RESOURCE
 from ..toolbox.windows import WindowRecord
 from ..ui import keymap
-from . import glue_desk, glue_os, glue_sony
+from . import decompressors, glue_desk, glue_os, glue_sony
 from .cpu import SETTLE
 from .dispatch import trap
 from .glue_common import _port
@@ -40,19 +42,44 @@ def _fkey_digit(ev) -> int | None:
 def _run_fkey(t, digit: int) -> bool:
     """Call the System file's 'FKEY' digit, a routine with no parameters,
     in this application's world, as GetNextEvent calls it.  False when
-    the System file has none: the keyDown stands then, as on a Mac."""
+    the System file has none: the keyDown stands then, as on a Mac.
+    Command-Shift-1 and -2 are the OS's own instead (TN OS 01): they
+    eject the floppy in drives 1 and 2 and are captured either way."""
+    if digit in (1, 2):
+        vol = t.system.files.in_drive(digit)
+        if vol is not None and vol.floppy:
+            glue_sony.eject(t, vol)
+        return True
     if t.system.sys_map.find(b"FKEY", digit) is None:
         return False
-    h = t.system.resources.get("FKEY", digit)
-    if not h:
-        return False
     from .runtime import SystemError68k
-    heap = t.system.heap_of(h)
-    heap.lock(h)
+    data = t.system.resources.peek("FKEY", digit)
+    if data is not None and data[:4] == COMPRESSED_TAG:
+        # A disk System's compressed 'FKEY' sits in the System heap still
+        # compressed; expand it by its 'dcmp' into a handle of its own,
+        # kept there as its patches may be called for good.
+        expanded = decompressors.expand(t, data)
+        if expanded is None:
+            log.warning("FKEY %d: its 'dcmp' can't expand it", digit)
+            return False
+        heap = t.system.sys_heap
+        h = heap.new_handle_with(expanded)
+        if not h:
+            return False
+        heap.set_state(h, LOCKED | RESOURCE)
+        heap.lock(h)
+        addr = heap.deref(h)
+    else:
+        h = t.system.resources.get("FKEY", digit)
+        if not h:
+            return False
+        heap = t.system.heap_of(h)
+        heap.lock(h)
+        addr = heap.deref(h)
     ctx = t.cpu.context()
     t.in_fkey = True
     try:
-        t.call_for(heap.deref(h), ())
+        t.call_for(addr, ())
     except SystemError68k as e:
         log.warning("FKEY %d stopped (%s)", digit, e)
         t.cpu.restore(ctx)

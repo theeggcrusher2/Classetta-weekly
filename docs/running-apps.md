@@ -990,7 +990,11 @@ System file's own `INIT` resources, in ID order, then each `INIT`
 resource of each extension file in the Extensions folder, in the
 folder's order, each called with its handle in A0 and left out if it
 stops with a system error. Their code sits in the system heap, so the
-traps they patch stay patched for every application after.
+traps they patch stay patched for every application after. A
+compressed `INIT` is expanded by its `dcmp` first, the extension
+file's own if it has one. `INIT`s are 68k code, so they wait for the
+first 68k application: a session that runs only PowerPC applications
+never runs them.
 
 From System 7.5.3's disk, with the options above:
 

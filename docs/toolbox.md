@@ -493,8 +493,11 @@ Command-Shift-number is captured there as on a Mac (TN OS 01): when
 the System file has an `FKEY` of that number, `GetNextEvent` and
 `WaitNextEvent` run it, a routine with no parameters, in the
 application's world, and give no keyDown for it. Without one the
-keyDown stands as an ordinary one, Command-Shift-1 and -2's disk
-eject apart, which macrt doesn't take.
+keyDown stands as an ordinary one. Command-Shift-1 and -2 are the
+OS's own apart from all `FKEY`s: they eject the floppy in drives 1
+and 2, and are captured either way. An `FKEY` compressed with a
+`dcmp` is expanded by it before it runs, as a compressed startup
+`INIT` is.
 
 A program that waits by calling `TickCount`, `Button`, `EventAvail`,
 `GetMouse`, `StillDown`, `GetKeys`, `WaitMouseUp`, `OSEventAvail`,
