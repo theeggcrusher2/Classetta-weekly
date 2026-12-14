@@ -249,7 +249,7 @@ def test_the_drivers_of_the_disks_system_file_join_macrts_own():
     assert {e.id: e.name for e in m.entries(b"DRVR")} == {2: b".Print", 20: b".say"}
     assert m.find(b"DRVR", 2).handle != System(disk_system=None).sys_map.find(b"DRVR", 2).handle
     assert m.find_named(b"OVLY", b"init").id == 136
-    assert m.find(b"INIT", 31) is None
+    assert m.find(b"INIT", 31) is not None   # its startup INITs too (run_boot_inits)
     alone = MacFile("System", type=b"ZSYS", rsrc=build_fork([Resource(b"OVLY", 1, b"x")]))
     assert System(disk_system=alone).sys_map.find(b"OVLY", 1) is None   # no driver for it
     real = MacFile("System", rsrc=build_fork([Resource(b"FONT", 3 << 7 | 9, b"Geneva 9")]))

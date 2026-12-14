@@ -483,6 +483,7 @@ class System:
         self.event_qels: dict[int, tuple] = {}
         self.init_patches: dict[int, TrapPatch] = {}      # trap key -> patch: the INITs'
         self.extensions_off: set[str] = set()           # control panels to open without their INITs
+        self.boot_inits_done = False                    # the startup INITs have run (controlpanel.run_boot_inits)
         self.script_settings: dict[int, int] = {}       # SetEnvirons verb -> value
         self.kchr_cache = 0                             # GetEnvirons(smKCHRCache)'s copy
         self.font_records: dict[tuple, int] = {}        # FMSwapFont's FONTs of host fonts
@@ -1114,9 +1115,11 @@ class System:
         return found
 
     def _disk_tables(self, f: MacFile) -> list[tuple]:
-        """The 'dcmp', 'fld#', 'itl2' and 'snd ' resources in f, the System file
-        on the disk the applications come from, and the control panels'
-        there.  A 'dcmp' is the code that expands the resources compressed
+        """The 'dcmp', 'fld#', 'itl2', 'snd ', 'FKEY' and 'INIT' resources in
+        f, the System file on the disk the applications come from, and the
+        control panels' there.  The 'FKEY's are what Command-Shift-number
+        runs and the 'INIT's what runs as the Mac starts up
+        (controlpanel.run_boot_inits).  A 'dcmp' is the code that expands the resources compressed
         with it, which the Resource Manager runs when rsrcfork can't
         (System 7.5's utilities' are compressed with its 'dcmp' 3); 'fld#'
         0 names the System Folder's folders, which Extensions Manager reads
@@ -1132,7 +1135,7 @@ class System:
             return []
         found, room = [], SOUND_ROOM
         for e in fork.entries:
-            if (e.type not in (b"dcmp", b"fld#", b"itl2", b"snd ")
+            if (e.type not in (b"dcmp", b"fld#", b"itl2", b"snd ", b"FKEY", b"INIT")
                     and not (e.id in CONTROL_PANEL_IDS and e.type not in APPLE_SYSTEM_TYPES)
                     or e.attrs & resCompressed or self.sys_map.find(e.type, e.id) is not None):
                 continue

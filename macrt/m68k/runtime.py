@@ -902,6 +902,9 @@ class Runner:
             if self.process.events.killed:
                 raise ProcessKilled()
             entry = self._start()
+            # The startup INITs, once, in the first 68k guest's thread
+            # with its stack and A5 in place (controlpanel.run_boot_inits).
+            controlpanel.run_boot_inits(self)
             if self.layout is controlpanel.LAYOUT:
                 controlpanel.run(self)
             else:

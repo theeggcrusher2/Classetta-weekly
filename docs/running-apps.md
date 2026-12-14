@@ -104,7 +104,7 @@ forces either. An application's own fonts are drawn from their bitmaps
 | An application built with MPW's far code model, its `CODE` segments starting with `$FFFF` | runs it when the runtime linked into it loads those segments itself, as Flash 2's does with `ReadPartialResource`; one whose jump table starts with far entries is refused at launch |
 | A desk accessory, in the System file or the application's own file | opens it from the application's Apple menu, or wherever the application lists it; it can't be run by itself |
 | A control panel: a `cdev` file with code of its own | runs it in a window of its own, as System 7's Finder did (see [Control panels](#control-panels)); a control panel that's an application, as System 7.5's Desktop Patterns is, runs as one |
-| Extensions (`INIT` files) | runs a control panel's own `INIT` resources as the panel opens, as a Mac runs them as it starts up (see [Control panels](#control-panels)); an extension that's a file of its own isn't run |
+| Extensions (`INIT` files) | runs a control panel's own `INIT` resources as the panel opens, as a Mac runs them as it starts up (see [Control panels](#control-panels)); an extension that's a file of its own runs at the first application's launch, with the System file's `INIT` resources |
 
 How far an application gets depends on the Toolbox calls it makes (see
 [What works](toolbox.md)). Programs that keep to the Toolbox do best:
@@ -984,8 +984,13 @@ resources left behind, it's opened again without them, as on a Mac
 started with its extensions off, and macrt's log says so. Traps an
 `INIT` patched with code in the system heap stay patched for the
 applications launched after; a patch in the panel's own memory goes
-when the panel closes. Extensions that are files of their own aren't
-run.
+when the panel closes. The startup `INIT`s run the same way at the
+first application's launch, in its thread and before its code: the
+System file's own `INIT` resources, in ID order, then each `INIT`
+resource of each extension file in the Extensions folder, in the
+folder's order, each called with its handle in A0 and left out if it
+stops with a system error. Their code sits in the system heap, so the
+traps they patch stay patched for every application after.
 
 From System 7.5.3's disk, with the options above:
 

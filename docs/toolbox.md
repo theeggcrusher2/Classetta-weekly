@@ -489,6 +489,13 @@ Secret Island of Dr. Quandary passes an empty region it never changes,
 starts only on a null event, and takes more than a tick to ask again:
 given a mouse-moved event each time, its window stayed white.
 
+Command-Shift-number is captured there as on a Mac (TN OS 01): when
+the System file has an `FKEY` of that number, `GetNextEvent` and
+`WaitNextEvent` run it, a routine with no parameters, in the
+application's world, and give no keyDown for it. Without one the
+keyDown stands as an ordinary one, Command-Shift-1 and -2's disk
+eject apart, which macrt doesn't take.
+
 A program that waits by calling `TickCount`, `Button`, `EventAvail`,
 `GetMouse`, `StillDown`, `GetKeys`, `WaitMouseUp`, `OSEventAvail`,
 `GetOSEvent` or `SystemTask` over and over, with nothing else between,
