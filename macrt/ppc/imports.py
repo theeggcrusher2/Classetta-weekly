@@ -3435,7 +3435,318 @@ def _runtime_alloc(t, cpu):
         return 0
 
 
+def _get_mem_fragment(t, cpu):
+    """GetMemFragment(memAddr, length, fragName, findFlags, connID,
+    mainAddr, errName) -> OSErr.  Prepares a memory-based fragment for
+    execution.  macrt already loads fragments directly, so this is a
+    no-op success: set *connID and *mainAddr, return fragNoErr."""
+    mem = t.mem
+    connID_p = _arg(cpu, 5)
+    mainAddr_p = _arg(cpu, 6)
+    memAddr = _arg(cpu, 1)
+    if connID_p:
+        mem.w32(connID_p, 1)
+    if mainAddr_p:
+        mem.w32(mainAddr_p, memAddr & mem.system.addr_mask)
+    return 0  # fragNoErr
+
+
+def _close_connection(t, cpu):
+    """CloseConnection(connID) -> OSErr.  Closes a connection to a
+    fragment.  macrt doesn't track fragment connections, so this is a
+    no-op success."""
+    return 0  # fragNoErr
+
+
+def _get_qd_globals_screen_bits(t, cpu):
+    """GetQDGlobalsScreenBits() -> long.  Returns the screen's pixel
+    depth (bit depth).  macrt's screen is typically 8-bit (256 colors)."""
+    return 8
+
+
+def _get_window_port_bounds(t, cpu):
+    """GetWindowPortBounds(window, rectPtr) -> OSErr.  Gets the port
+    bounds of a window.  macrt doesn't have full Carbon window support,
+    so return a default 640x480 bounds rect and noErr."""
+    rect_ptr = _arg(cpu, 2)
+    if rect_ptr:
+        mem = t.mem
+        mem.w16(rect_ptr, 0)       # top
+        mem.w16(rect_ptr + 2, 0)   # left
+        mem.w16(rect_ptr + 4, 480) # bottom
+        mem.w16(rect_ptr + 6, 640) # right
+    return 0  # noErr
+
+
+def _cf_bundle_get_main_bundle(t, cpu):
+    """CFBundleGetMainBundle() -> CFBundleRef.  Returns 0 since macrt
+    doesn't implement Core Foundation bundles."""
+    return 0
+
+
+def _new_modal_filter_upp(t, cpu):
+    """NewModalFilterUPP(userRoutine UPP) -> ModalFilterUPP.  Creates a
+    universal procedure pointer for a modal filter procedure.  macrt
+    dispatches directly, so return a dummy non-zero descriptor."""
+    return 0x1000
+
+
+def _new_user_item_upp(t, cpu):
+    """NewUserItemUPP(userRoutine UPP) -> UserItemUPP.  Creates a UPP for
+    a dialog user item procedure.  Return a dummy non-zero descriptor."""
+    return 0x1000
+
+
+def _get_qd_globals_arrow(t, cpu):
+    """GetQDGlobalsArrow() -> CursorHandle.  Returns the arrow cursor.
+    macrt doesn't have cursors as handles, so return 0."""
+    return 0
+
+
+def _set_dialog_default_item(t, cpu):
+    """SetDialogDefaultItem(theDialog, itemNo) -> void.  Sets the default
+    item in a dialog.  No-op."""
+    return 0
+
+
+def _get_param_text(t, cpu):
+    """GetParamText(messageNumber, str) -> void.  Gets parameter text from
+    a string list.  No-op."""
+    return 0
+
+
+def _get_dialog_window(t, cpu):
+    """GetDialogWindow(theDialog) -> WindowPtr.  Returns the window for a
+    dialog.  Return 0 since macrt doesn't track dialog windows as
+    Carbon-style windows."""
+    return 0
+
+
+# UPP creation routines - return dummy non-zero descriptors since macrt
+# dispatches directly without UPP indirection
+def _upp_creator(t, cpu):
+    return 0x1000
+
+
+def _more_master_pointers(t, cpu):
+    """MoreMasterPointers(count) -> void.  Allocates more master pointers
+    for the Memory Manager.  macrt handles this implicitly, so return
+    void."""
+    return 0
+
+
+def _make_data_executable(t, cpu):
+    """MakeDataExecutable(addr, length) -> OSErr.  Makes data executable
+    for self-modifying code.  macrt maps all guest RAM as
+    read-write-execute, so this is a no-op success."""
+    return 0  # noErr
+
+
 HANDLERS = {
+    # CarbonLib / CFM fragment loading
+    "GetMemFragment": _get_mem_fragment, "CloseConnection": _close_connection,
+    "MoreMasterPointers": _more_master_pointers,
+    "MakeDataExecutable": _make_data_executable,
+    "NewModalFilterUPP": _new_modal_filter_upp,
+    "NewUserItemUPP": _new_user_item_upp,
+    "GetQDGlobalsScreenBits": _get_qd_globals_screen_bits,
+    "GetQDGlobalsArrow": _get_qd_globals_arrow,
+    "GetWindowPortBounds": _get_window_port_bounds,
+    "SetDialogDefaultItem": _set_dialog_default_item,
+    "GetParamText": _get_param_text,
+    "GetDialogWindow": _get_dialog_window,
+    "CFBundleGetMainBundle": _cf_bundle_get_main_bundle,
+    # UPP creation routines (CarbonLib)
+    "UCCreateTextBreakLocator": _upp_creator,
+    "NewThreadEntryUPP": _upp_creator,
+    "NewThreadSwitchUPP": _upp_creator,
+    "NewIOCompletionUPP": _upp_creator,
+    "NewTimerUPP": _upp_creator,
+    "NewGrowZoneUPP": _upp_creator,
+    # Thread Manager routines
+    "GetCurrentThread": _no_op,
+    "SetThreadSwitcher": _no_op,
+    "Enqueue": _no_op,
+    "NewThread": _no_op,
+    "ThreadBeginCritical": _no_op,
+    "SetThreadStateEndCritical": _no_op,
+    "YieldToThread": _no_op,
+    # QuickDraw / Window / Menu / Dialog / TextEdit initialization
+    "InitGraf": _init_graf, "InitFonts": _no_op, "InitWindows": _no_op,
+    "InitMenus": _no_op, "InitDialogs": _no_op, "InitTE": _no_op,
+    "InitCursor": _no_op, "CQDInit": _no_op, "QDInit": _no_op,
+    # Events, mouse, timing
+    "TickCount": _tick_count, "GetNextEvent": _get_next_event,
+    "WaitNextEvent": _wait_next_event, "EventAvail": _event_avail,
+    "FlushEvents": lambda t, c: (t.tb.FlushEvents(_arg(c, 1) & 0xFFFF,
+                                                   _arg(c, 2) & 0xFFFF), 0)[1],
+    "GetMouse": _get_mouse,
+    "Button": lambda t, c: 1 if t.tb.Button() else 0,
+    "StillDown": lambda t, c: 1 if t.tb.StillDown() else 0,
+    "WaitMouseUp": lambda t, c: 1 if t.tb.WaitMouseUp() else 0,
+    "Delay": _delay,
+    # Windows
+    "NewWindow": _new_window, "GetNewWindow": _get_new_window,
+    "CloseWindow": lambda t, c: _window_call(t, c, "CloseWindow"),
+    "DisposeWindow": lambda t, c: _window_call(t, c, "DisposeWindow"),
+    "ShowWindow": lambda t, c: _window_call(t, c, "ShowWindow"),
+    "HideWindow": lambda t, c: _window_call(t, c, "HideWindow"),
+    "SelectWindow": lambda t, c: _window_call(t, c, "SelectWindow"),
+    "BringToFront": lambda t, c: _window_call(t, c, "BringToFront"),
+    "FrontWindow": _front_window, "FindWindow": _find_window,
+    "BeginUpdate": lambda t, c: _window_call(t, c, "BeginUpdate"),
+    "EndUpdate": lambda t, c: _window_call(t, c, "EndUpdate"),
+    "SetWTitle": _set_w_title, "GetWTitle": _get_w_title,
+    "SetWRefCon": _set_w_refcon, "GetWRefCon": _get_w_refcon,
+    "MoveWindow": _move_window, "SizeWindow": _size_window,
+    "ZoomWindow": _zoom_window,
+    # Menus
+    "NewMenu": _new_menu, "GetMenu": _get_menu, "InsertMenu": _insert_menu,
+    "GetMHandle": _get_m_handle,
+    "MenuSelect": _menu_select, "MenuKey": _menu_key,
+    "SetItem": lambda t, c: _menu_item_string(t, c, True),
+    "GetItem": lambda t, c: _menu_item_string(t, c, False),
+    "CountMItems": _count_m_items,
+    "DrawMenuBar": lambda t, c: (t.tb.DrawMenuBar(), 0)[1],
+    "ClearMenuBar": lambda t, c: (t.tb.ClearMenuBar(), 0)[1],
+    "HiliteMenu": lambda t, c: (t.tb.HiliteMenu(_s16(_arg(c, 1))), 0)[1],
+    "DeleteMenu": lambda t, c: (t.tb.DeleteMenu(_s16(_arg(c, 1))), 0)[1],
+    "EnableItem": lambda t, c: _menu_item_flag(t, c, True),
+    "DisableItem": lambda t, c: _menu_item_flag(t, c, False),
+    "CheckItem": lambda t, c: _menu_item_checked(t, c),
+    "SetItemMark": lambda t, c: _menu_item_mark(t, c),
+    # Memory manager
+    "NewHandle": _new_handle, "NewPtr": _new_ptr,
+    "DisposeHandle": _dispose_handle, "DisposePtr": _dispose_ptr,
+    "GetHandleSize": _get_handle_size, "GetPtrSize": _get_ptr_size,
+    "SetHandleSize": _set_handle_size, "SetPtrSize": _set_ptr_size,
+    "HandTo": _hand_to, "HandToHand": _hand_to_hand, "MemError": _mem_error,
+    "PtrAndHand": _ptr_and_hand, "PtrToHand": _ptr_to_hand,
+    "GetDCtlEntry": _get_dctl_entry, "DrvrInstall": _drvr_install,
+    "NewEmptyHandle": lambda t, c: _heap(t).new_empty_handle(),
+    "HLock": _no_op, "HUnlock": _no_op, "HPurge": _no_op, "HNoPurge": _no_op,
+    "MoveHHi": _no_op, "EmptyHandle": _no_op,
+    # Resources
+    "GetResource": _get_resource, "Get1Resource": _get_resource,
+    "GetNamedResource": _get_named_resource,
+    "Get1NamedResource": _get_named_resource,
+    "ReleaseResource": _release_resource, "LoadResource": _load_resource,
+    "SizeResource": _size_resource, "GetString": _get_string,
+    "GetIndString": _get_ind_string, "CountResources": _count_resources,
+    "Count1Resources": _count_resources, "GetIndResource": _get_ind_resource,
+    "Get1IndResource": _get_ind_resource, "GetResInfo": _get_res_info,
+    "DetachResource": _no_op, "SetResLoad": _no_op, "UpdateResFile": _no_op,
+    # Misc OS / toolbox
+    "ExitToShell": _exit_to_shell, "SysBeep": _sys_beep, "Gestalt": _gestalt,
+    "GetResourceInfo": _no_op,
+    "TEInit": _no_op, "__setjmp": _no_op,
+    "GetApplLimit": _get_appl_limit, "SetApplLimit": _set_appl_limit,
+    "LMGetApplLimit": _get_appl_limit, "LMSetApplLimit": _set_appl_limit,
+    "LMGetCurStackBase": _lm_get_cur_stack_base,
+    "MaxApplZone": _max_appl_zone, "MoreMasters": _no_op,
+    "GetZone": _get_zone, "InfoScrap": _info_scrap, "LoadScrap": _no_op,
+    "GetCursor": _get_cursor, "SetCursor": _no_op,
+    "SysEnvirons": _sys_environs,
+    "GetScriptManagerVariable": _no_op, "SetScriptManagerVariable": _no_op,
+    "DebugStr": _debug_str, "GetMainDevice": _get_main_device,
+    "GetDateTime": _get_date_time,
+    "GetTrapAddress": _get_trap_address, "NGetTrapAddress": _get_trap_address,
+    "DrawString": _draw_string, "SetPt": _set_pt, "GetKeys": _get_keys,
+    "GetPort": _get_port, "SetPort": _set_port,
+    "ObscureCursor": _obscure_cursor, "DrawDialog": _draw_dialog,
+    "PtInRect": _pt_in_rect, "PBGetFCBInfoSync": _pb_get_fcb_info_sync,
+    "DILoad": _no_op, "GetTime": _get_date_time,
+    "LMGetMBarHeight": _lm_get_mbar_height, "GetMBarHeight": _lm_get_mbar_height,
+    "CountDITL": _count_ditl, "BitAnd": _bit_and, "BitShift": _bit_shift,
+    "EmptyRect": _empty_rect, "EqualRect": _equal_rect,
+    "GetWMgrPort": _get_wmgr_port, "GetCWMgrPort": _get_cwmgr_port,
+    "LMGetROM85": _lm_get_rom85, "LMSetROM85": _lm_set_rom85,
+    "SetWinColor": _set_win_color, "HasDepth": _has_depth,
+    "GetCurrentProcess": _get_current_process,
+    "PBOpenWDSync": _pb_open_wd,
+    "FSOpen": _fs_open, "FSRead": _fs_read, "FSClose": _fs_close,
+    "FSMakeFSSpec": _fs_make_fsspec, "ResolveAliasFile": _resolve_alias_file,
+    "FSpCreate": _fsp_create, "FSpOpenDF": _fsp_open_df,
+    "FSpOpenRF": _fsp_open_rf, "FSpGetFInfo": _fsp_get_finfo,
+    "FSpSetFInfo": _fsp_set_finfo,
+    "GetEOF": _get_eof, "SetFPos": _set_fpos, "FSWrite": _fs_write,
+    "PBGetCatInfoSync": _pb_get_cat_info, "PBGetCatInfoAsync": _pb_get_cat_info,
+    "PBSetCatInfoSync": _pb_set_cat_info, "PBSetCatInfoAsync": _pb_set_cat_info,
+    "PBGetFInfoSync": lambda t, c: _pb_get_finfo(t, c, False),
+    "PBHGetFInfoSync": lambda t, c: _pb_get_finfo(t, c, True),
+    "PBGetVInfoSync": lambda t, c: _pb_get_vinfo(t, c, False),
+    "PBHGetVInfoSync": lambda t, c: _pb_get_vinfo(t, c, True),
+    "GetVol": _get_vol, "HGetVol": _h_get_vol, "GetVRefNum": _get_vref_num,
+    "LMGetMBarHeight": _lm_get_mbar_height, "LMGetSysMap": _lm_get_sys_map,
+    "LMGetTopMap": _lm_get_top_map, "LMGetCurMap": _lm_get_cur_map,
+    "SetRect": _set_rect, "InsetRect": _inset_rect, "BlockMove": _block_move,
+    "BitTst": _bit_tst, "BitSet": _bit_set,
+    "NewHandleClear": _new_handle_clear, "NewPtrClear": _new_ptr_clear,
+    "FreeMem": _free_mem, "MaxBlock": _max_block, "CompactMem": _compact_mem,
+    "PurgeMem": _purge_mem, "PurgeSpace": _purge_space, "ReserveMem": _reserve_mem,
+    "SndSoundManagerVersion": _snd_sound_manager_version,
+    "HMGetBalloons": _no_op, "AEInstallCoercionHandler": _no_op,
+    "NewCWindow": _new_c_window,
+    "AppendResMenu": _append_res_menu, "TENew": _te_new,
+    "LMGetTEScrpHandle": _lm_get_te_scrp_handle,
+    "LMSetTEScrpLength": _lm_set_te_scrp_length,
+    "TEPaste": _te_paste, "TEUpdate": _te_update,
+    "TextFont": _text_font, "TextFace": _text_face, "TextSize": _text_size,
+    "GetFontInfo": _get_font_info, "EmptyRgn": _empty_rgn,
+    "InvalRect": _inval_rect,
+    "NewPalette": _new_palette, "SetPalette": _no_op, "GetScrap": _get_scrap,
+    "LMGetCurApName": _lm_get_cur_ap_name, "RecoverHandle": _recover_handle,
+    "GetGWorldPixMap": _get_gworld_pixmap,
+    "BlockMoveData": _block_move_data, "c2pstr": _c2pstr,
+    "ClipRect": _clip_rect, "CopyRgn": _copy_rgn, "DrawControls": _draw_controls,
+    "EraseRect": _erase_rect, "GetControlValue": _get_control_value,
+    "GetCTSeed": _get_ct_seed, "GetGWorld": _get_gworld,
+    "GetPixBaseAddr": _get_pix_base_addr, "HideControl": _hide_control,
+    "HiliteControl": _hilite_control, "HideDialogItem": _hide_dialog_item,
+    "LMGetMemErr": _lm_get_mem_err, "LMGetWindowList": _lm_get_window_list,
+    "LockPixels": _lock_pixels, "NewControl": _new_control,
+    "OffsetRect": _offset_rect, "SectRect": _sect_rect,
+    "SetControlTitle": _set_control_title, "LocalToGlobal": _local_to_global,
+    "OpenCPort": _open_cport, "ForeColor": _fore_color,
+    "BackColor": _back_color, "DrawPicture": _draw_picture,
+    "SetGWorld": _set_gworld, "SetOrigin": _set_origin,
+    "ValidRect": _valid_rect, "UnlockPixels": _unlock_pixels,
+    "StackSpace": _stack_space, "StdBits": _std_bits, "ShowHide": _no_op,
+    "GetGDevice": _get_gdevice, "SetGDevice": _set_gdevice,
+    "NewPixMap": _new_pixmap, "DisposePixMap": _dispose_pixmap,
+    "CopyPixMap": _copy_pixmap, "GetCTable": _get_ctable,
+    "CopyBits": _copy_bits, "Microseconds": _microseconds,
+    "Random": _random,
+    "GetNewCWindow": _get_new_c_window, "GetPicture": _get_picture,
+    "StringToNum": _string_to_num, "NumToString": _num_to_string,
+    "PutScrap": _put_scrap, "ZeroScrap": _zero_scrap, "MoveTo": _move_to,
+    "LineTo": _line_to, "DisposeRgn": _dispose_rgn, "GetCIcon": _get_cicon,
+    "GetForeColor": _get_fore_color, "GetBackColor": _get_back_color,
+    "RGBBackColor": _rgb_back_color, "HiliteWindow": _hilite_window,
+    "PaintBehind": _paint_behind, "CalcVisBehind": _calc_vis_behind,
+    "GetNewMBar": _get_new_mbar, "SetMenuBar": _set_menu_bar,
+    "Munger": _munger, "GetToolTrapAddress": _get_tool_trap_address,
+    "RectRgn": _rect_rgn, "SectRgn": _sect_rgn, "GetPenState": _get_pen_state,
+    "FrameRect": _frame_rect, "GetClip": _get_clip,
+    "RectInRgn": _rect_in_rgn, "SetEmptyRgn": _set_empty_rgn,
+    "TextMode": _text_mode, "GlobalToLocal": _global_to_local,
+    "SetClip": _set_clip, "SetPenState": _set_pen_state,
+    "DrawText": _draw_text, "TextWidth": _text_width,
+    "VisibleLength": _visible_length, "Long2Fix": _long2fix,
+    "GetSysDirection": _get_sys_direction, "SecondsToDate": _seconds_to_date,
+    "CloseResFile": _close_res_file,
+    "SetControlValue": _set_control_value,
+    "SetControlMinimum": _set_control_minimum,
+    "SetControlMaximum": _set_control_maximum,
+    "SetControlAction": _set_control_action,
+    "OffsetRgn": _offset_rgn, "DiffRgn": _diff_rgn,
+    "FMSwapFont": _fm_swap_font, "TESetSelect": _te_set_select,
+    "TESetText": _te_set_text_ppc, "DrawGrowIcon": _draw_grow_icon,
+    "TruncString": _trunc_string, "LMGetHiliteMode": _lm_get_hilite_mode,
+    "LMSetHiliteMode": _lm_set_hilite_mode, "PaintRgn": _paint_rgn,
+    "LMGetDAStrings": _lm_get_da_strings, "LMGetCurApRefNum": _lm_get_cur_ap_ref_num,
+    "LMSetCurActivate": _lm_set_cur_activate, "IUMagPString": _iumag_pstring,
+    "BackPat": _back_pat, "GetMaxDevice": _get_max_device,
     # QuickDraw / Window / Menu / Dialog / TextEdit initialization
     "InitGraf": _init_graf, "InitFonts": _no_op, "InitWindows": _no_op,
     "InitMenus": _no_op, "InitDialogs": _no_op, "InitTE": _no_op,

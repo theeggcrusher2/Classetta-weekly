@@ -855,6 +855,7 @@ class Runner:
         self.missing_asked: collections.Counter = collections.Counter()
         self.internal_error: str | None = None      # the traceback, if macrt failed running it
         self._ppc_fault_pc: int | None = None       # last PPC fault address, to avoid retry loops
+        self._ppc_fetch_fault_pc: int | None = None # last PPC fetch-fault address, to avoid retry loops
         self.temp_handles: set[int] = set()         # TempNewHandle's
         self.trace = False
         self.menu_rect = 0          # mbRect's answer while MenuSelect pulls a menu down
@@ -1086,13 +1087,23 @@ class Runner:
                         cpu.pc = event.at  # re-execute the faulting instruction
                         continue
                     # Fetch faults (errno 8) on PPC: typically branching to
-                    # an unresolved import stub's return address. Stop gracefully.
+                    # an unresolved import stub's return address, or to PEF
+                    # data sections that contain a routine descriptor instead
+                    # of executable code.  Skip past the faulting
+                    # instruction and continue with r3=0; track the faulting
+                    # PC to avoid infinite loops on the same address.
                     if self.cpu_type == "ppc" and event.detail == 8:
-                        log.error("PPC fetch fault at PC 0x%06X: unresolved import return",
-                                  event.at)
-                        self._ppc_reg_dump(cpu)
-                        self.internal_error = f"PPC fetch fault at 0x{event.at:06X}"
-                        break
+                        if event.at == self._ppc_fetch_fault_pc:
+                            # Same instruction faults again: give up
+                            log.error("PPC fetch fault at PC 0x%06X: errno %d",
+                                      event.at, event.detail)
+                            self._ppc_reg_dump(cpu)
+                            self.internal_error = f"PPC fetch fault at 0x{event.at:06X}"
+                            break
+                        self._ppc_fetch_fault_pc = event.at
+                        cpu.pc = (event.at + 4) & cpu.mask
+                        cpu.set_r(3, 0)
+                        continue
                     log.error("PPC fault at PC 0x%06X: errno %d",
                               event.at, event.detail)
                     self._ppc_reg_dump(cpu)
