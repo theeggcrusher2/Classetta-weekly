@@ -2943,6 +2943,47 @@ def _lm_set_hilite_mode(t, cpu):
     return 0
 
 
+def _get_wmgr_port(t, cpu):
+    # GetWMgrPort() -> GrafPtr: InterfaceLib returns the port itself
+    # (the 68k trap writes it through an out-pointer). Returning 0 made
+    # Funnel Web Lite 3.6 draw through a null port and fault.
+    from ..toolbox import lowmem
+    return t.mem.r32(lowmem.WMgrPort)
+
+
+def _get_cwmgr_port(t, cpu):
+    from ..toolbox import lowmem
+    return t.mem.r32(lowmem.WMgrCPort) or t.mem.r32(lowmem.WMgrPort)
+
+
+def _lm_get_rom85(t, cpu):
+    from ..toolbox import lowmem
+    return t.mem.r16(lowmem.ROM85)
+
+
+def _lm_set_rom85(t, cpu):
+    from ..toolbox import lowmem
+    t.mem.w16(lowmem.ROM85, _arg(cpu, 1) & 0xFFFF)
+    return 0
+
+
+def _set_win_color(t, cpu):
+    from ..m68k.glue_cport import SetWinColor
+    SetWinColor(t, _arg(cpu, 1), _arg(cpu, 2))
+    return 0
+
+
+def _has_depth(t, cpu):
+    from ..m68k.glue_video import HasDepth
+    return HasDepth(t, _arg(cpu, 1), _s16(_arg(cpu, 2)),
+                    _s16(_arg(cpu, 3)), _s16(_arg(cpu, 4))) & 0xFFFF
+
+
+def _get_current_process(t, cpu):
+    from ..m68k.glue_process import GetCurrentProcess
+    return GetCurrentProcess(t, _arg(cpu, 1)) & 0xFFFF
+
+
 def _paint_rgn(t, cpu):
     # PaintRgn(rgnHandle): fill with the pen pattern (no glue trap;
     # goes through the same region painter the shape verbs use).
@@ -3349,6 +3390,10 @@ HANDLERS = {
     "GetTrapAddress": _get_trap_address, "NGetTrapAddress": _get_trap_address,
     "DrawString": _draw_string, "SetPt": _set_pt, "GetKeys": _get_keys,
     "GetPort": _get_port, "SetPort": _set_port,
+    "GetWMgrPort": _get_wmgr_port, "GetCWMgrPort": _get_cwmgr_port,
+    "LMGetROM85": _lm_get_rom85, "LMSetROM85": _lm_set_rom85,
+    "SetWinColor": _set_win_color, "HasDepth": _has_depth,
+    "GetCurrentProcess": _get_current_process,
     "PBOpenWDSync": _pb_open_wd,
     "FSOpen": _fs_open, "FSRead": _fs_read, "FSClose": _fs_close,
     "FSMakeFSSpec": _fs_make_fsspec, "ResolveAliasFile": _resolve_alias_file,

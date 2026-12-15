@@ -10,12 +10,16 @@ from macrt.ppc.imports import (DATA_SYMBOL_SIZE, ImportInfo, _ae_create_desc,
                                _ae_send, _call_universal_proc,
                                _count_m_items, _deref_function_descriptor,
                                _find_symbol, _fs_make_fsspec,
+                               _get_cwmgr_port, _get_current_process,
                                _get_device_list, _get_next_device,
+                               _get_wmgr_port, _has_depth,
                                _h_get_vol, _insert_menu,
+                               _lm_get_rom85, _lm_set_rom85,
                                _load_cppc_fragment, _menu_from_handle,
                                _new_handle, _new_handle_clear, _new_ptr,
                                _new_routine_descriptor, _point_value,
-                               _ppc_spec, _snd_channel_status,
+                               _ppc_spec, _set_win_color,
+                               _snd_channel_status,
                                _snd_dispose_channel, _snd_new_channel,
                                _snd_play, _te_get_text, _te_update,
                                _test_device_attribute, build_import_space,
@@ -672,3 +676,50 @@ def test_call_universal_proc_falls_back_to_the_stack_arguments(monkeypatch):
         ppc_toc_base=0x5000, ppc_stub_map={}))
     assert _call_universal_proc(t, _Cpu({3: 0x20000, 1: sp})) == 0
     assert seen == [[0x11, 0x22, 0x33, 0x44]]
+
+
+def test_get_wmgr_port_returns_the_port_itself():
+    """InterfaceLib's GetWMgrPort returns the GrafPtr, where the 68k
+    trap writes it through an out-pointer. Returning 0 made Funnel Web
+    Lite 3.6 draw through a null port and fault at $99FEC."""
+    from macrt.toolbox import lowmem
+    mem = _ByteMem()
+    mem.w32(lowmem.WMgrPort, 0x12340)
+    t = SimpleNamespace(mem=mem)
+    assert _get_wmgr_port(t, _Cpu({})) == 0x12340
+    assert _get_cwmgr_port(t, _Cpu({})) == 0x12340      # no colour port yet
+    mem.w32(lowmem.WMgrCPort, 0x56780)
+    assert _get_cwmgr_port(t, _Cpu({})) == 0x56780
+
+
+def test_lm_get_rom85_round_trips_low_memory():
+    mem = _ByteMem()
+    from macrt.toolbox import lowmem
+    mem.w16(lowmem.ROM85, 0x3FFF)
+    t = SimpleNamespace(mem=mem)
+    assert _lm_get_rom85(t, _Cpu({})) == 0x3FFF
+    assert _lm_set_rom85(t, _Cpu({3: 0x7FFF})) == 0
+    assert _lm_get_rom85(t, _Cpu({})) == 0x7FFF
+
+
+def test_window_colour_depth_and_process_imports_delegate(monkeypatch):
+    """The remaining InterfaceLib imports added for the magazine PPC
+    samples forward to the same 68k glue, with signed depth words and
+    the OSErr masked as a word."""
+    import macrt.m68k.glue_cport as cport
+    import macrt.m68k.glue_process as process
+    import macrt.m68k.glue_video as video
+    seen = []
+    monkeypatch.setattr(cport, "SetWinColor",
+                        lambda t, w, ct: seen.append(("colour", w, ct)))
+    monkeypatch.setattr(video, "HasDepth",
+                        lambda t, gdh, d, which, flags: seen.append(
+                            ("depth", gdh, d, which, flags)) or 3)
+    monkeypatch.setattr(process, "GetCurrentProcess",
+                        lambda t, p: seen.append(("psn", p)) or -50)
+    t = SimpleNamespace(mem=_ByteMem())
+    assert _set_win_color(t, _Cpu({3: 0x1000, 4: 0x2000})) == 0
+    assert _has_depth(t, _Cpu({3: 0x1000, 4: 0xFFFF, 5: 2, 6: 3})) == 3
+    assert _get_current_process(t, _Cpu({3: 0x3000})) == 0xFFCE
+    assert seen == [("colour", 0x1000, 0x2000),
+                    ("depth", 0x1000, -1, 2, 3), ("psn", 0x3000)]
