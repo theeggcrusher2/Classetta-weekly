@@ -36,7 +36,7 @@ from PyQt6.QtCore import QEvent, QObject, QPoint, Qt, QTimer
 from PyQt6.QtGui import QCursor, QGuiApplication, QImage, QPainter, QPixmap
 from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox, QVBoxLayout, QWidget
 
-from ..m68k.segload import Layout
+from ..m68k.segload import Layout, has_code
 from ..m68k.sound import WaveFile
 from ..macfile import Folder, MacFile, VolumeFolder, fonts_beside, load_volume, system_on
 from ..process import GuestMain, Process
@@ -77,6 +77,52 @@ _SIDECAR_STYLES = ("._", ".AppleDouble", ".rsrc", ".rsrc/", "%")
 def row_bytes_ok(n: int) -> bool:
     """Whether n bytes will do as DisplayConfig.row_bytes: ROW_BYTES."""
     return not n & 1 and 0 < n < 0x4000
+
+
+def _app_pef(app: MacFile, data: bytes) -> tuple[bytes, int] | None:
+    """The application's own PEF container, as (fork, offset).
+
+    Some fat applications have no PEF of their own: their resource fork
+    carries a Plug-In For Code Fragment (type Dcmp/Ncmp/hdi2) whose
+    PEF is a *codec*, not the app's fragment. Scanning the whole fork
+    found that PEF first and loaded it as the program (MACAST Lite
+    2.1's entry became the CPPC header $AAFE0700). Only a 'cfrg'-named
+    data offset, the data fork itself, or a 'SHEL' resource holds the
+    application's fragment.
+    """
+    off = -1
+    if app.rsrc:
+        try:
+            from ..resfork import open_fork
+            from ..pef import cfrg_data_fork_offset
+            fork = open_fork(app.rsrc)
+            entry = fork.find(b"cfrg", 0)
+            if entry is not None:
+                coff = cfrg_data_fork_offset(fork.raw(entry))
+                if (coff is not None and coff + 8 <= len(data)
+                        and data[coff:coff + 8] == b"Joy!peff"):
+                    off = coff
+        except Exception:
+            pass
+    if off < 0:
+        from ..pef import find_pef_container
+        off = find_pef_container(data)
+    if off >= 0:
+        return data, off
+    if app.rsrc:
+        from ..pef import find_pef_container
+        try:
+            fork = open_fork(app.rsrc)
+            for entry in fork.entries:
+                if entry.type != b"SHEL":
+                    continue
+                blob = fork.raw(entry)
+                roff = find_pef_container(blob)
+                if roff >= 0:
+                    return blob, roff
+        except Exception:
+            pass
+    return None
 
 
 @dataclass
@@ -505,12 +551,25 @@ class Display(QObject):
         # Before the process (and its thread) exists: its preferences are
         # in force from its first instruction, low-memory SysVersion too.
         applied = self._apply_preferences(app) if app is not None else None
+        cpu_type = self.config.cpu_type
+        pef = None
+        if cpu_type == "ppc" and app is not None:
+            pef = _app_pef(app, bytes(app.data or b""))
+            if pef is None:
+                # A fat app with only 68k CODE runs its CODE even on a
+                # PPC model: a plugin's PEF in its resource fork is not
+                # the application's fragment to enter.
+                try:
+                    if has_code(app):
+                        cpu_type = "m68k"
+                except Exception:
+                    pass
         try:
             proc = Process(self.system, name, main,
                            EventQueue(lambda: (self.system.input.position, self.input.modifiers)),
                            app=app, folder=folder, page_option=page_option, memory=memory,
                            as_panel=as_panel, code0=code0, finder_info=finder_info,
-                           cpu_type=self.config.cpu_type)
+                           cpu_type=cpu_type)
         except BaseException:
             self._restore_preferences(applied)   # never launched: nothing keeps its answers
             raise
@@ -523,48 +582,14 @@ class Display(QObject):
         # For PPC apps, locate the PEF container (its "Joy!peff" magic may
         # not start at byte 0 of the data fork) and load its sections into
         # guest memory at their preferred addresses.
-        if self.config.cpu_type == "ppc" and app is not None:
-            from macrt.pef import (PefContainer, PefLoader,
-                                   cfrg_data_fork_offset, find_pef_container)
+        if cpu_type == "ppc" and app is not None:
+            from macrt.pef import PefContainer, PefLoader
             from macrt.ppc.imports import build_import_space, import_space_size
             try:
-                data = bytes(app.data)
-                off = -1
-                if app.rsrc:
-                    # CFM locates the fragment by the offset its
-                    # 'cfrg' resource names; scanning for the magic
-                    # can find a stray header first (RoF Shapes
-                    # Patcher: one 331 bytes before the fragment).
-                    try:
-                        from macrt.resfork import open_fork
-                        fork = open_fork(app.rsrc)
-                        entry = fork.find(b"cfrg", 0)
-                        if entry is not None:
-                            coff = cfrg_data_fork_offset(fork.raw(entry))
-                            if (coff is not None and coff + 8 <= len(data)
-                                    and data[coff:coff + 8] == b"Joy!peff"):
-                                off = coff
-                    except Exception:
-                        pass
-                if off < 0:
-                    # Scan, but only accept a plausible container: a
-                    # stray magic inside 68k code (BBEdit Lite 4.6)
-                    # parses to garbage sections and a span no heap
-                    # could ever hold.
-                    off = find_pef_container(data)
-                if off < 0 and app.rsrc:
-                    # Some apps keep their PEF in a resource fork
-                    # resource (type 'SHEL', id 0 in System Sculptor
-                    # Demo and its Metrowerks kin) instead of the data
-                    # fork.  The container's own offsets are relative
-                    # to its start either way.
-                    rsrc = bytes(app.rsrc)
-                    roff = find_pef_container(rsrc)
-                    if roff >= 0:
-                        data, off = rsrc, roff
-                if off < 0:
+                if pef is None:
                     print("macrt: no PEF container in data fork")
                 else:
+                    data, off = pef
                     container = PefContainer(data[off:])
                     mem = self.system.mem
                     loader = PefLoader()

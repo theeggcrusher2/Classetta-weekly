@@ -382,10 +382,13 @@ class Machine:
         if system.model.hardware >> gestaltHasASC & 1:
             self.asc = ASC()
             self.asc.map(self.cpu.uc, self.chips.asc)
-        else:
-            # Where the chip is on a colour machine, reads 0 without one:
-            # Excel 1.5, where the ROM's version is below $0100, reads two
-            # words there and compares them with 'RA'.
+        elif not system.mmu_32_bit:
+            # Where the chip is on a colour 24-bit machine, reads 0 without
+            # one: Excel 1.5, where the ROM's version is below $0100,
+            # reads two words there and compares them with 'RA'.  On a
+            # 32-bit machine ASC_BASE is inside RAM, and _map_address_space
+            # has already mapped that hole as empty; mapping it again
+            # here would be an overlapping MMIO map.
             map_empty(self.cpu.uc, ASC_BASE, ASC_BASE + ASC_SIZE)
         self.speaker = Speaker(self.mem, self.via, system.sound, self.asc, self.cpu)
         self.cpu.sound_waiting = lambda: (self.sound.counting() or self.speaker.waiting
@@ -699,6 +702,7 @@ class Machine:
         # Programs that load code call this before they run it.
         mem.w32(lowmem.jCacheFlush, self.stub_for(dispatch.trap_key(0xA0BD)))  # FlushCodeCache
         mem.w32(lowmem.jUnnamed_BF, self.stub_for(dispatch.trap_key(0xA0BF)))  # unnamed trap $A0BF
+        mem.w32(lowmem.jUnnamed_C0, self.stub_for(dispatch.trap_key(0xA0C0)))  # unnamed trap $A0C0
         mem.w32(lowmem.jDTInstall, self.stub_for(dispatch.trap_key(0xA082)))   # DTInstall
         glue_devices.init(self)
 

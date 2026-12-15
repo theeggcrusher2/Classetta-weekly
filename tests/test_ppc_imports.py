@@ -723,3 +723,27 @@ def test_window_colour_depth_and_process_imports_delegate(monkeypatch):
     assert _get_current_process(t, _Cpu({3: 0x3000})) == 0xFFCE
     assert seen == [("colour", 0x1000, 0x2000),
                     ("depth", 0x1000, -1, 2, 3), ("psn", 0x3000)]
+
+
+def test_lm_get_and_set_sf_save_disk_use_the_world():
+    """LMGet/LMSetSFSaveDisk are the Standard File volume's negative
+    vRefNum, switched with the application's low-memory world.
+    PrintShop Mail 4.02 Demo calls the setter at startup."""
+    from macrt.ppc.imports import _lm_get_sf_save_disk, _lm_set_sf_save_disk
+    from macrt.toolbox import lowmem
+    words = {}
+
+    class _World:
+        def r16(self, addr):
+            v = words[addr]
+            return v - 0x10000 if v & 0x8000 else v
+
+        def w16(self, addr, value):
+            words[addr] = value & 0xFFFF
+
+    t = SimpleNamespace(process=SimpleNamespace(world=_World()))
+    words[lowmem.SFSaveDisk] = 0xFFCE                  # -50
+    assert _lm_get_sf_save_disk(t, _Cpu({})) == -50
+    assert _lm_set_sf_save_disk(t, _Cpu({3: 0xFFFFFFF3})) == 0  # -13
+    assert words[lowmem.SFSaveDisk] == 0xFFF3
+    assert _lm_get_sf_save_disk(t, _Cpu({})) == -13

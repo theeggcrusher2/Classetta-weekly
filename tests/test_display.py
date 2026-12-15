@@ -1060,3 +1060,24 @@ def test_the_grow_icon_is_clipped_to_the_ports_clip(harness):
     assert image.pixelColor(r.right - 15, 10) == black
     assert image.pixelColor(r.right - 10, r.bottom - 15) == black
     assert image.pixelColor(10, r.bottom - 15) != black
+
+
+def test_app_pef_ignores_plugin_resources():
+    """A fat app's resource fork may hold a codec plug-in's PEF (Dcmp,
+    Ncmp, hdi2). It is not the app's fragment: MACAST Lite 2.1's plugin
+    entry was the CPPC header $AAFE0700, which the PPC core tried to
+    fetch as code. Only 'SHEL' resources hold an app fragment in a fork.
+    """
+    from types import SimpleNamespace
+
+    from macrt.resfork import Resource, build_fork
+    from macrt.ui.display import _app_pef
+    from test_pef import _container
+
+    pef = _container()
+    plugin = SimpleNamespace(data=b"", rsrc=build_fork([Resource(b"Dcmp", 240, pef)]))
+    assert _app_pef(plugin, b"") is None
+    shel = SimpleNamespace(data=b"", rsrc=build_fork([Resource(b"SHEL", 0, pef)]))
+    assert _app_pef(shel, b"") == (pef, 0)
+    plain = SimpleNamespace(data=b"junk" + pef, rsrc=b"")
+    assert _app_pef(plain, plain.data) == (plain.data, 4)

@@ -1651,6 +1651,15 @@ def _pb_h_get_vol_sync(t, cpu):
 
 def _lm_get_sf_save_disk(t, cpu):
     # LMGetSFSaveDisk() -> Integer - vRefNum of last save disk
+    from ..toolbox import lowmem
+    return t.process.world.r16(lowmem.SFSaveDisk)
+
+
+def _lm_set_sf_save_disk(t, cpu):
+    # LMSetSFSaveDisk(vRefNum): Standard File's last save disk, as a
+    # negative vRefNum. PrintShop Mail 4.02 Demo calls the setter.
+    from ..toolbox import lowmem
+    t.process.world.w16(lowmem.SFSaveDisk, _s16(_arg(cpu, 1)))
     return 0
 
 
@@ -3509,7 +3518,7 @@ HANDLERS = {
     "HSetZone": _h_set_zone,
     "NewColorDialog": _new_color_dialog,
     "PBHGetVolSync": _pb_h_get_vol_sync,
-    "LMGetSFSaveDisk": _lm_get_sf_save_disk,
+    "LMGetSFSaveDisk": _lm_get_sf_save_disk, "LMSetSFSaveDisk": _lm_set_sf_save_disk,
     "PBHGetVolParmsSync": _pb_h_get_vol_parms_sync,
     "GetDeviceList": _get_device_list,
     "PBHOpenDFSync": _pb_h_open_df_sync,

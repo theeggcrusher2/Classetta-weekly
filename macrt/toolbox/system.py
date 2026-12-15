@@ -253,7 +253,10 @@ MODELS = {
         mmu_32_bit=True,   # a Power Mac is a 32-bit machine: handle master
                            # pointers are clean addresses, no flag byte
                            # over the high bits a PPC dereference would read
-        cpu_core=None,     # PPC uses Unicorn UC_ARCH_PPC, not M68K
+        # A PPC Mac also runs 68k code through its emulator. PPC-only apps
+        # enter the PPC core; fat apps with no PEF of their own need this
+        # 68k core to run their CODE resources.
+        cpu_core=UC_CPU_M68K_M68020,
     ),
 }
 

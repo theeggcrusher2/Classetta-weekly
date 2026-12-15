@@ -103,6 +103,17 @@ def test_the_unnamed_bf_vector_is_code(harness):
     assert dispatch.implemented(0xA0BF)
 
 
+def test_the_unnamed_c0_vector_is_code(harness):
+    """MACAST Lite 2.1 calls trap $A0C0 through lowmem $700 with the
+    File Manager lock held; a zero vector there sent it to address 0."""
+    h = harness()
+    proc, _ = launch_hello(h)
+    mem = proc.system.mem
+    entry = mem.r32(lowmem.jUnnamed_C0)
+    assert mem.read(entry, 4) == b"\xA0\xC0\x4E\x75"      # trap $A0C0; RTS
+    assert dispatch.implemented(0xA0C0)
+
+
 def test_the_finder_is_what_exit_to_shell_would_launch(harness):
     """FinderName (Inside Macintosh II, Segment Loader), as After Dark
     3.0's INIT reads it to know when the Finder is running."""

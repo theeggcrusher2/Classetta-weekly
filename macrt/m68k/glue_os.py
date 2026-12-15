@@ -376,6 +376,15 @@ def FlushCodeCache(t):
     t.cpu.flush_code()
 
 
+@raw(0xA0C0)
+def Unnamed_A0C0(t, word):
+    """The other unnamed private OS entry MACAST Lite 2.1 calls through
+    its low-memory vector ($700), with the File Manager lock held. Its
+    routine is not part of macrt's File Manager emulation; report
+    failure instead of jumping through a zero vector."""
+    t.cpu.set_d(0, 0xFFFFFFFF)
+
+
 @raw(0xA0BF)
 def Unnamed_A0BF(t, word):
     """A private File Manager entry, trap $A0BF, reached through its

@@ -103,6 +103,7 @@ ToExtFS = 0x3F2         # the external file system hook
 FSFCBLen = 0x3F6        # length of a file control block; positive under HFS
 jCacheFlush = 0x6F4     # vector to the routine that flushes the processor's caches
 jUnnamed_BF = 0x6FC     # OS trap table slot $BF (trap $A0BF): a private File Manager entry
+jUnnamed_C0 = 0x700     # OS trap table slot $C0 (trap $A0C0): another private entry
 JHideCursor = 0x800     # vectors to QuickDraw's cursor routines
 JShowCursor = 0x804
 JShieldCursor = 0x808
