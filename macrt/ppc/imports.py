@@ -2999,6 +2999,31 @@ def _obscure_cursor(t, cpu):
     return 0
 
 
+def _count_ditl(t, cpu):
+    from ..m68k.glue_dialogs import CountDITL
+    return CountDITL(t, _arg(cpu, 1)) & 0xFFFF
+
+
+def _bit_and(t, cpu):
+    from ..m68k.glue_utilities import BitAnd
+    return BitAnd(t, _arg(cpu, 1), _arg(cpu, 2)) & 0xFFFFFFFF
+
+
+def _bit_shift(t, cpu):
+    from ..m68k.glue_utilities import BitShift
+    return BitShift(t, _arg(cpu, 1), _s16(_arg(cpu, 2))) & 0xFFFFFFFF
+
+
+def _empty_rect(t, cpu):
+    from ..m68k.glue_quickdraw import EmptyRect
+    return 1 if EmptyRect(t, _arg(cpu, 1)) else 0
+
+
+def _equal_rect(t, cpu):
+    from ..m68k.glue_quickdraw import EqualRect
+    return 1 if EqualRect(t, _arg(cpu, 1), _arg(cpu, 2)) else 0
+
+
 def _draw_dialog(t, cpu):
     from ..m68k.glue_dialogs import DrawDialog
     DrawDialog(t, _arg(cpu, 1))
@@ -3425,6 +3450,9 @@ HANDLERS = {
     "ObscureCursor": _obscure_cursor, "DrawDialog": _draw_dialog,
     "PtInRect": _pt_in_rect, "PBGetFCBInfoSync": _pb_get_fcb_info_sync,
     "DILoad": _no_op, "GetTime": _get_date_time,
+    "LMGetMBarHeight": _lm_get_mbar_height, "GetMBarHeight": _lm_get_mbar_height,
+    "CountDITL": _count_ditl, "BitAnd": _bit_and, "BitShift": _bit_shift,
+    "EmptyRect": _empty_rect, "EqualRect": _equal_rect,
     "GetWMgrPort": _get_wmgr_port, "GetCWMgrPort": _get_cwmgr_port,
     "LMGetROM85": _lm_get_rom85, "LMSetROM85": _lm_set_rom85,
     "SetWinColor": _set_win_color, "HasDepth": _has_depth,

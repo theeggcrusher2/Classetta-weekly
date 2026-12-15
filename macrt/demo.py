@@ -45,7 +45,8 @@ from .m68k.segload import has_code, has_powerpc_code, why_no_code
 from .macfile import (ArchiveFolder, ContainerFolder, HostFolder, MacFile, alias_open,
                       archive_entries, archive_file, container_kind, is_alias,
                       is_control_panel, launch_target, open_application, open_disks)
-from .prefs import (MOUNT_RO, MOUNT_RW, default_prefs_path, read_mounts, write_mounts)
+from .prefs import (MOUNT_RO, MOUNT_RW, default_prefs_path, parse_os_version, read_mounts,
+                    write_mounts)
 from .pef import find_pef_container
 from .resfork import is_fork
 from .toolbox import constants as k
@@ -293,6 +294,9 @@ def parse_args(argv=None):
                     help="the Mac it says it is: a Mac Plus's 68000, a Mac II's 68020 and "
                          "68881, a Mac IIx's 68030 and 68882, or a Mac IIci's 68030 with "
                          "32-bit addressing, for programs that need one (default: plus)")
+    ap.add_argument("--os-version", type=parse_os_version, metavar="VERSION", default=None,
+                    help="the System version to report, e.g. 9.2.2 on a PPC Mac or 7.5.5 "
+                         "on a 68k one (default: the model's)")
     ap.add_argument("--depth", type=int, choices=[1, 2, 4, 8, 16, 32], default=None,
                     help="with --model ii or iix, the screen's bits a pixel: 1 for black and "
                          "white, 2 to 8 for colours by a colour table, 16 and 32 for direct "
@@ -646,6 +650,7 @@ def main(argv=None) -> int:
                                         start_time=args.start_time,
                                         save_root=_save_root(args),
                                         prefs=_prefs_path(args),
+                                        os_version=args.os_version,
                                         mounts=[(p, m) for p, m in mounts.items()],
                                         sidecar_style=args.sidecar_style))
     except (OSError, ValueError) as e:      # a screen too big, a WAV file that can't be made

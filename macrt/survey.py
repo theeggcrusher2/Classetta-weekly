@@ -165,6 +165,7 @@ from .m68k import glue_aevents as ae
 from .m68k.dispatch import trap_name
 from .m68k.sound import SILENCE
 from .macfile import open_application
+from .prefs import parse_os_version
 from .toolbox import dialogs, lowmem
 from .toolbox.constants import dialogKind
 from .toolbox.events import parse_start_time
@@ -179,7 +180,7 @@ OUTCOMES = ("running", "quit", "failed", "system error", "internal error", "faul
 FIELDS = {"name", "file", "app", "model", "depth", "size", "row_bytes", "memory", "system",
           "speed", "wait", "settle", "steps", "timeout", "trace", "outside_port_rect",
           "boot_image", "dump_volume", "start_time", "version", "clock", "reference",
-          "reference_tolerance", "saves", "prefs", "record_traps"}
+          "reference_tolerance", "saves", "prefs", "record_traps", "os_version"}
 # A strict run (assertions, or a reference to compare against) declares its
 # version and clock, as systemless's play scripts do: version 1, advanced
 # in waits and polls measured in frontend ticks of 1/60 s.
@@ -604,6 +605,10 @@ def check_runs(data, base: Path) -> list[dict]:
                                       or value < 0 or (value == 0 and not zero)):
                 raise ValueError(f"{where}: {key} is a number, "
                                  + ("0 or more" if zero else "more than 0"))
+        if entry.get("os_version") is not None:
+            v = entry["os_version"]
+            if isinstance(v, bool) or not isinstance(v, int) or not 0x600 <= v <= 0x922:
+                raise ValueError(f"{where}: os_version is a packed version, 0x600 to 0x922")
         if entry.get("depth") not in (None, 1, 2, 4, 8, 16, 32):
             raise ValueError(f"{where}: depth is 1, 2, 4, 8, 16 or 32")
         if entry.get("depth") not in (None, 1) and not MODELS[entry["model"]].color:
@@ -650,7 +655,7 @@ def one_argv(entry: dict, out: Path) -> list[str]:
     argv = [*entry["file"], "--out", str(out), "--model", entry["model"]]
     for key in ("app", "depth", "size", "row_bytes", "memory", "system", "speed", "wait",
                 "steps", "boot_image", "dump_volume", "start_time", "version", "clock",
-                "reference", "reference_tolerance", "prefs"):
+                "reference", "reference_tolerance", "prefs", "os_version"):
         if entry.get(key) not in (None, ""):
             argv += [f"--{key.replace('_', '-')}", str(entry[key])]
     if entry.get("settle"):
@@ -692,6 +697,7 @@ class Run:
                                              for s in self.steps) else None)
         self.result = {
             "name": self.out.name, "file": args.file, "app": args.app, "model": args.model,
+            "os_version": getattr(args, "os_version", None),
             "start_time": getattr(args, "start_time", None),
             "version": getattr(args, "version", None), "clock": getattr(args, "clock", None),
             "reference": getattr(args, "reference", None),
@@ -841,6 +847,7 @@ class Run:
                 sound=False, boot_image=getattr(args, "boot_image", None),
                 start_time=getattr(args, "start_time", None), save_root=save_root,
                 prefs=getattr(args, "prefs", None),
+                os_version=getattr(args, "os_version", None),
                 record=getattr(args, "record_traps", None)), audio=self.audio)
         except (OSError, ValueError) as e:
             return self.finish("can't open", str(e))
@@ -1699,6 +1706,9 @@ def parse_args(argv=None):
                      help="how many bytes apart the screen's rows are, as macrt's --row-bytes")
     one.add_argument("--memory", type=int, metavar="K")
     one.add_argument("--system", metavar="FILE")
+    one.add_argument("--os-version", type=parse_os_version, metavar="VERSION",
+                     help="the System version to report, e.g. 9.2.2 (PPC default) "
+                          "or 7.5.5 (other models)")
     one.add_argument("--speed", type=float)
     one.add_argument("--wait", type=float, default=DEFAULT_WAIT,
                      help=f"seconds to wait before the steps (default {DEFAULT_WAIT:.0f})")

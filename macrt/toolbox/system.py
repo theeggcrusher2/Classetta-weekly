@@ -305,6 +305,9 @@ SYSTEM_FILE = "System"
 # 7's, or a later System 7's when the System file's 'vers' 1 says so.
 SYSTEM_VERSION = 0x0701
 LAST_SYSTEM_7 = 0x0761
+# A Power Mac's own System, and the newest version a run may report.
+PPC_SYSTEM_VERSION = 0x0922
+OLDEST_VERSION = 0x0600
 # The System file's standard definition procedures, and the selectors
 # their code passes to _DialogDispatch (see System.defproc).  A selector's
 # high byte is the size of the arguments in words.
@@ -338,11 +341,17 @@ def file_version(f: MacFile | None) -> int:
     return int.from_bytes(body[:2], "big") if body and len(body) >= 2 else 0
 
 
-def system_version(f: MacFile | None) -> int:
-    """The System version to give, with f the System file in use or on
-    the applications' disk: its 'vers' 1's, as System 7.5's own utilities
-    look for 7.5, but never earlier than SYSTEM_VERSION (macrt is a System
-    7) or later than LAST_SYSTEM_7."""
+def system_version(f: MacFile | None, model: str | None = None,
+                   override: int | None = None) -> int:
+    """The System version to report: a Power Mac's 9.2.2 by default,
+    otherwise a System 7's from the System file being used (or on the
+    applications' disk), never earlier than SYSTEM_VERSION or later
+    than LAST_SYSTEM_7. An override (the --os-version flag) applies to
+    any model, bounded by the versions a Mac could have run."""
+    if override is not None:
+        return min(max(override, OLDEST_VERSION), PPC_SYSTEM_VERSION)
+    if model == "ppc":
+        return PPC_SYSTEM_VERSION
     vers = file_version(f)
     if not vers:
         return SYSTEM_VERSION
@@ -382,7 +391,8 @@ class System:
                  speed: float | None = None, model: str = "plus", sound: Sequence = (),
                  depth: int | None = None, row_bytes: int | None = None,
                  boot_image: str | Path | None = None,
-                 start_time: int | None = None):
+                 start_time: int | None = None,
+                 os_version: int | None = None):
         """system_file: a real System file to use in place of macrt's own.
         disk_system: the System file on the disk the applications come
         from, whose fonts macrt's own adds (see _disk_fonts), and
@@ -406,6 +416,7 @@ class System:
         w, h = screen_size
         self.speed = speed
         self.sound = list(sound)
+        self.model_key = model
         self.model = MODELS[model]
         # Whether addresses are whole: a 24-bit Mac ignores the top byte,
         # so the mask strips it.  RAM and the heaps take their copy from
@@ -417,7 +428,7 @@ class System:
         self.ram_size = RAM32_SIZE if self.model.mmu_32_bit else RAM_SIZE
         self.chips = device_map(self.model)
         self.rom_base = ROM32_BASE if self.model.mmu_32_bit else self.ram_size
-        self.version = system_version(system_file or disk_system)
+        self.version = system_version(system_file or disk_system, self.model_key, os_version)
         if depth is None:
             depth = COLOR_DEPTH if self.model.color else 1
         if depth not in DEPTHS or (depth != 1 and not self.model.color):

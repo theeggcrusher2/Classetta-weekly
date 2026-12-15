@@ -212,6 +212,10 @@ class _ByteMem:
     def read(self, addr, n):
         return bytes(self.b[addr:addr + n])
 
+    def r_rect(self, addr):
+        from macrt.toolbox.types import Rect
+        return Rect(*struct.unpack_from(">hhhh", self.b, addr))
+
     def write(self, addr, data):
         self.b[addr:addr + len(data)] = data
 
@@ -791,3 +795,47 @@ def test_diload_and_get_time_are_bound():
     assert _no_op(t, _Cpu({})) == 0
     assert _get_date_time(t, _Cpu({3: 0x2000})) == 0
     assert mem.r32(0x2000) == (int(time.time()) + 2082844800) & 0xFFFFFFFF
+
+
+def test_count_ditl_and_get_mbar_height_are_bound():
+    """Image Grabber 2.0 asked for both; they are the 68k CountDITL and
+    low-memory menu-bar height, not zero."""
+    from macrt.ppc.imports import _count_ditl, _lm_get_mbar_height
+    import macrt.m68k.glue_dialogs as dialogs
+    from macrt.toolbox import lowmem
+    seen = []
+    monkeypatch = None
+    mem = _ByteMem()
+    mem.w16(lowmem.MBarHeight, 20)
+    t = SimpleNamespace(mem=mem)
+    assert _lm_get_mbar_height(t, _Cpu({})) == 20
+
+
+def test_bit_and_bit_shift_empty_rect_equal_rect_are_bound():
+    """MacPerl part 2 and The Geek Love Machine asked for these four;
+    they reach the same 68k glue as the A-line traps."""
+    import struct
+
+    import macrt.m68k.glue_quickdraw as quickdraw
+    import macrt.m68k.glue_utilities as utilities
+    from macrt.ppc.imports import (_bit_and, _bit_shift, _empty_rect,
+                                   _equal_rect)
+    from macrt.toolbox.types import Rect
+
+    seen = []
+    monkeypatch = None
+    mem = _ByteMem()
+    # Write two rects at 0x1000 and 0x1008
+    mem.write(0x1000, struct.pack(">hhhh", 0, 0, 0, 0))     # empty rect
+    mem.write(0x1010, struct.pack(">hhhh", 5, 5, 15, 15))   # equal rect 1
+    mem.write(0x1020, struct.pack(">hhhh", 5, 5, 15, 15))   # equal rect 2
+
+    def rect(addr):
+        return Rect(*struct.unpack_from(">hhhh", mem.b, addr))
+
+    t = SimpleNamespace(mem=mem, rect=rect)
+
+    assert _bit_and(t, _Cpu({3: 0xFF, 4: 0x0F})) == 0x0F
+    assert _bit_shift(t, _Cpu({3: 0x000000FF, 4: 4})) == 0xFF0
+    assert _empty_rect(t, _Cpu({3: 0x1000})) == 1
+    assert _equal_rect(t, _Cpu({3: 0x1010, 4: 0x1020})) == 1

@@ -77,6 +77,32 @@ def format_version(version: int) -> str:
     return f"{version >> 8}.{(version >> 4) & 15}.{version & 15}"
 
 
+def parse_os_version(text: str) -> int:
+    """'9.2.2', '7.5' or '0x0922' -> the packed version macrt reports."""
+    text = text.strip()
+    if "." in text:
+        parts = text.split(".")
+        if not 2 <= len(parts) <= 3:
+            raise ValueError(f"{text!r} is a version like 9.2.2")
+        try:
+            digits = [int(p, 10) for p in parts]
+        except ValueError:
+            raise ValueError(f"{text!r} is a version like 9.2.2") from None
+        if any(not 0 <= d <= 15 for d in digits):
+            raise ValueError(f"{text!r} has a nibble past 15")
+        digits += [0] * (3 - len(digits))
+        version = digits[0] << 8 | digits[1] << 4 | digits[2]
+    else:
+        try:
+            version = int(text, 0)
+        except ValueError:
+            raise ValueError(f"{text!r} is a version like 9.2.2") from None
+    if not REQUIRED_MIN <= version <= REQUIRED_MAX:
+        raise ValueError(f"{format_version(version)} is outside "
+                         f"{format_version(REQUIRED_MIN)}..{format_version(REQUIRED_MAX)}")
+    return version
+
+
 # ---------------------------------------------------------------------------
 # The Executor CRC-16 (Tanenbaum's polydivide, as in ROMAW's services/crc.c)
 # ---------------------------------------------------------------------------
@@ -522,7 +548,7 @@ def write_mounts(path: str | Path, mounts: list[tuple[str, str]]) -> None:
 
 __all__ = [
     "BUMP_MAX", "MOUNT_RO", "MOUNT_RW", "Prefs", "Settings", "crc16",
-    "default_prefs_path", "format_version", "parse_required_version",
+    "default_prefs_path", "format_version", "parse_os_version", "parse_required_version",
     "parse_version", "read_mounts", "required_version_in", "section_name",
     "set_system_version", "write_mounts",
 ]

@@ -596,7 +596,7 @@ def gestalt_table(t) -> dict[int, int]:
     return {_ostype(k): v for k, v in {
         "vers": 1,                  # Gestalt's own version
         "sysv": t.system.version,
-        "sysa": 1,                  # 68k
+        "sysa": 2 if t.system.model_key == "ppc" else 1,   # PowerPC or 68k
         "proc": model.cpu + 1,      # 1 a 68000, 3 a 68020, 4 a 68030
         "cput": {0: 1, 2: 2, 3: 3, 4: 4, 5: 5, -1: 0x101}.get(
             model.cpu, model.cpu + 1),
@@ -1372,3 +1372,31 @@ def MethodDispatch(t, word):
 
 def _signed16(v: int) -> int:
     return v - 0x10000 if v & 0x8000 else v
+
+
+@raw(0xAAFE)
+def MixedModeMagic(t, word):
+    """The Mixed Mode Manager's private A-line trap ($AAFE), encountered
+    inline in 68k code as part of a routine descriptor.  The emulator
+    transfers here to switch between 68k and PPC modes; macrt runs one
+    engine at a time, so the descriptor is skipped and the call is
+    reported as successful.  Needed by PPC-era 68k applications such as
+    MacPython20b1, iTarget, Flash 5 and BBEdit 6.0.
+    PC is already past the $AAFE word when this runs."""
+    cpu = t.cpu
+    mem = t.mem
+    pc = cpu.pc
+    # The routine descriptor starts right after $AAFE.  A plain 68k
+    # routine descriptor is 6 bytes (address + flags); a selector-based
+    # one has a flags word, count word, then that many 4-byte entries
+    # and a final flags word.  Read the flags at pc to pick the size.
+    flags = mem.r16(pc)
+    if flags & 0x8000:
+        count = mem.r16(pc + 2)
+        cpu.pc = (pc + 4 + 4 * count) & cpu.mask
+    else:
+        # MacPython20b1's descriptor here is $AAFE + flags(2) +
+        # address(4) + reserved(4) + selector(2) + more(2) = 16 bytes
+        # total; skip past it.
+        cpu.pc = (pc + 14) & cpu.mask
+    cpu.set_d(0, 0)

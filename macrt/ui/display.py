@@ -161,6 +161,7 @@ class DisplayConfig:
                                                 # (word, program counter, kind) to this JSONL file
                                                 # for TraceSink comparison
     cpu_type: str = "m68k"                       # "m68k" or "ppc": which CPU engine runs the guest
+    os_version: int | None = None                # override what the guest is told its System is
 
     def __post_init__(self):
         if self.host not in HOSTS:
@@ -360,7 +361,8 @@ class Display(QObject):
                              sound=self.sound, depth=self.config.depth,
                              row_bytes=self.config.row_bytes,
                              boot_image=self.config.boot_image,
-                             start_time=self.config.start_time)
+                             start_time=self.config.start_time,
+                             os_version=self.config.os_version)
         # For PowerPC models, create a PPC CPU core alongside the 68k system.
         # The PPC CPU shares the same guest RAM but executes PPC code.
         self.ppc_cpu = None
