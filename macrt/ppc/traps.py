@@ -257,6 +257,38 @@ def WaitNextEvent(cpu, trap_word):
     return 1 if got else 0
 
 
+@trap(0xAAFE)
+def MixedModeMagic(cpu, trap_word):
+    """Mixed Mode Manager private trap ($AAFE).  On 68k, $AAFE is an
+    inline A-line trap followed by a routine descriptor; the emulator
+    traps here to switch between 68k and PowerPC modes.  On PowerPC,
+    some PPC-era applications call through routine descriptors whose
+    first word is $AAFE.  macrt reads the descriptor at PC (right after
+    the sc) and, for a PowerPC target routine (ISA=1), jumps to its
+    procDescriptor so the call proceeds.  For a 68k target (ISA=0) from
+    PPC code there's no mode switch yet -- just acknowledge and return 0.
+    Full 68k<->PowerPC mode switching is a future extension."""
+    t = cpu.toolbox
+    mem = t.mem
+    pc = cpu.pc
+    try:
+        isa = mem.r8(pc + 15)
+    except Exception:
+        cpu.set_r(3, 0)
+        return 0
+    if isa == 1:        # kPowerPCISA: call the PPC routine directly
+        try:
+            proc_desc = mem.r32(pc + 17)
+            if proc_desc:
+                cpu.pc = proc_desc & cpu.mask
+                cpu.set_r(3, 0)
+                return 0
+        except Exception:
+            pass
+    cpu.set_r(3, 0)
+    return 0
+
+
 __all__ = [
     "TrapDispatcher",
     "dispatcher",

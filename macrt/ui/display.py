@@ -120,15 +120,19 @@ def _app_pef(app: MacFile, data: bytes) -> tuple[bytes, int] | None:
                 roff = find_pef_container(blob)
                 if roff >= 0:
                     return blob, roff
-            # Last resort: any PEF anywhere in the resource fork.  Only
-            # reached when the app has no CODE (else it would already run
-            # as 68k), so a plug-in PEF can't be mistaken for the app.
-            if not has_code(app):
-                for entry in fork.entries:
-                    blob = fork.raw(entry)
-                    roff = find_pef_container(blob)
-                    if roff >= 0:
-                        return blob, roff
+            # Last resort: any PEF anywhere in the resource fork.  A fat
+            # app may keep its PEF fragment in a resource (Dcmp, Ncmp,
+            # hdi2, SHEL or any other type); if it also has 68k CODE the
+            # PEF is its PowerPC fragment, not a plug-in.  Only skip
+            # resources that are clearly containers for other code
+            # types: a 'CODE' resource holds 68k code, not a PEF.
+            for entry in fork.entries:
+                if entry.type == b"CODE":
+                    continue
+                blob = fork.raw(entry)
+                roff = find_pef_container(blob)
+                if roff >= 0:
+                    return blob, roff
         except Exception:
             pass
     return None

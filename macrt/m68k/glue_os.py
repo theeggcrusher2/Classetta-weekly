@@ -1377,24 +1377,34 @@ def _signed16(v: int) -> int:
 @raw(0xAAFE)
 def MixedModeMagic(t, word):
     """The Mixed Mode Manager's private A-line trap ($AAFE), encountered
-    inline in 68k code as part of a routine descriptor.  The emulator
-    transfers here to switch between 68k and PPC modes; macrt runs one
-    engine at a time, so the descriptor is skipped and the call is
-    reported as successful.  Needed by PPC-era 68k applications such as
-    MacPython20b1, iTarget, Flash 5 and BBEdit 6.0.
+    inline in 68k code as part of a routine descriptor.  Reads the
+    routine descriptor right after $AAFE: for a PowerPC target routine
+    (ISA=1), jumps to its procDescriptor so the call proceeds; for a
+    68k target (ISA=0) from PPC code, switches to the 68k engine
+    (not yet implemented -- skips the descriptor and returns 0, which
+    lets simple PPC-era 68k apps proceed past the stub).  Skipping the
+    descriptor without executing its data prevents the line-1111 trap
+    that killed MacPython20b1, iTarget, Flash 5, BBEdit 6.x, etc.
     PC is already past the $AAFE word when this runs."""
     cpu = t.cpu
     mem = t.mem
     pc = cpu.pc
-    # The routine descriptor right after $AAFE is:
-    #   4-byte routine address, then 2-byte flags.
-    #   Bit 15 of flags clear: plain 68k routine descriptor (8 bytes total
-    #   including $AAFE).  Bit 15 set: selector-based descriptor with a
-    #   2-byte count word followed by that many 4-byte entries.
-    flags = mem.r16(pc + 4)
-    if flags & 0x8000:
-        count = mem.r16(pc + 6)
-        cpu.pc = (pc + 8 + 4 * count) & cpu.mask
-    else:
-        cpu.pc = (pc + 6) & cpu.mask
+    # Routine descriptor header after $AAFE:
+    #   pc+0: version (1), pc+1: flags (1), pc+2: reserved1 (4)
+    #   pc+6: reserved2 (1), pc+7: selectorInfo (1), pc+8: routineCount (2)
+    version = mem.r8(pc)
+    routine_count = mem.r16(pc + 8)
+    # Size after $AAFE: 10-byte header + (routineCount+1) 19-byte records
+    desc_size = 10 + (routine_count + 1) * 19
+    # For a PowerPC target routine, jump to its procDescriptor
+    # (first record at pc+10, ISA at offset+5, procDescriptor at offset+7)
+    isa = mem.r8(pc + 15)
+    if isa == 1:        # kPowerPCISA: call the PPC routine directly
+        proc_desc = mem.r32(pc + 17)
+        if proc_desc:
+            cpu.pc = proc_desc & cpu.mask
+            cpu.set_d(0, 0)
+            return
+    # 68k target or unreadable descriptor: skip past it and return 0
+    cpu.pc = (pc + desc_size) & cpu.mask
     cpu.set_d(0, 0)

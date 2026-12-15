@@ -1013,6 +1013,22 @@ class Runner:
                 elif event.kind == "interrupted":
                     break  # interrupted
                 elif event.kind == "exception":
+                    # On PowerPC, some PPC-era 68k applications encounter
+                    # the Mixed Mode Manager trap $AAFE as an illegal
+                    # instruction (the emulator would normally switch
+                    # modes here).  Skip past the $AAFE word so execution
+                    # can continue -- this keeps apps like MacPython20b1,
+                    # iTarget, Flash 5 and BBEdit 6.x from dying on the
+                    # stub.  Full 68k<->PowerPC mode switching is pending.
+                    if self.cpu_type == "ppc":
+                        try:
+                            w = self.mem.r32(event.at & self.mem.system.addr_mask)
+                            if (w & 0xFFFF0000) == 0xAAFE0000:
+                                cpu.pc = (event.at + 4) & cpu.mask
+                                cpu.set_r(3, 0)
+                                continue
+                        except Exception:
+                            pass
                     log.error("PPC exception 0x%02X at PC 0x%06X",
                               event.detail, event.at)
                     self._ppc_reg_dump(cpu)

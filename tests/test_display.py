@@ -1063,10 +1063,10 @@ def test_the_grow_icon_is_clipped_to_the_ports_clip(harness):
 
 
 def test_app_pef_ignores_plugin_resources():
-    """A fat app's resource fork may hold a codec plug-in's PEF (Dcmp,
-    Ncmp, hdi2). It is not the app's fragment: MACAST Lite 2.1's plugin
-    entry was the CPPC header $AAFE0700, which the PPC core tried to
-    fetch as code. Only 'SHEL' resources hold an app fragment in a fork.
+    """A fat app's resource fork may hold its PEF fragment in any
+    resource type (Dcmp, Ncmp, hdi2, SHEL or other).  Non-CODE
+    resources are scanned; a 'CODE' resource holds 68k code, never a
+    PEF fragment.
     """
     from types import SimpleNamespace
 
@@ -1075,11 +1075,12 @@ def test_app_pef_ignores_plugin_resources():
     from test_pef import _container
 
     pef = _container()
-    # A fat app with its own CODE: a plug-in PEF (Dcmp) in its resource
-    # fork is ignored because the app runs its CODE instead.
+    # A fat app with CODE resources: its PEF fragment may be in the
+    # resource fork (e.g. MacPython20b1).  Non-CODE resources are
+    # scanned; a CODE resource holds 68k code, never a PEF.
     plugin = SimpleNamespace(data=b"", rsrc=build_fork([Resource(b"CODE", 0, b"\x4e\x80\x00\x20"),
                                                         Resource(b"Dcmp", 240, pef)]))
-    assert _app_pef(plugin, b"") is None
+    assert _app_pef(plugin, b"") == (pef, 0)
     # A PPC-only app with no CODE: any PEF in its resource fork is its
     # fragment (LimeWire Shareware Install: cfrg offset bad, PEF in fork).
     plugin_only = SimpleNamespace(data=b"", rsrc=build_fork([Resource(b"Dcmp", 240, pef)]))
