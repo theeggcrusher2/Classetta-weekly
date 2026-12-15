@@ -3571,6 +3571,9 @@ HANDLERS = {
     "ThreadBeginCritical": _no_op,
     "SetThreadStateEndCritical": _no_op,
     "YieldToThread": _no_op,
+    "ThreadEndCritical": _no_op,
+    # Queue Manager
+    "Dequeue": _no_op,
     # QuickDraw / Window / Menu / Dialog / TextEdit initialization
     "InitGraf": _init_graf, "InitFonts": _no_op, "InitWindows": _no_op,
     "InitMenus": _no_op, "InitDialogs": _no_op, "InitTE": _no_op,
