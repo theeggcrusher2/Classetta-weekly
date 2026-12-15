@@ -25,6 +25,7 @@ forward instead), and the trackers answer blocking calls like MenuSelect.
 from __future__ import annotations
 
 import os
+import struct
 import sys
 import time
 import traceback
@@ -86,10 +87,36 @@ def _app_pef(app: MacFile, data: bytes) -> tuple[bytes, int] | None:
     carries a Plug-In For Code Fragment (type Dcmp/Ncmp/hdi2) whose
     PEF is a *codec*, not the app's fragment. Scanning the whole fork
     found that PEF first and loaded it as the program (MACAST Lite
-    2.1's entry became the CPPC header $AAFE0700). Only a 'cfrg'-named
-    data offset, the data fork itself, or a 'SHEL' resource holds the
-    application's fragment.
+    2.1's entry became the CPPC header $AAFE0700). A PEF whose entry
+    point is the CPPC magic $AAFE0700 is a plug-in wrapper, not the
+    app's fragment, and is skipped.
     """
+    from ..pef import (find_pef_container, PefContainer)
+
+    def _pef_entry_is_cppc(blob: bytes, roff: int) -> bool:
+        """True if the PEF at ``blob[roff:]`` has an entry point that is
+        the CPPC handle magic $AAFE0700 (a plug-in wrapper, not the
+        app's executable fragment)."""
+        try:
+            container = PefContainer(blob[roff:])
+        except Exception:
+            return True   # can't parse: treat as plug-in, skip it
+        loader = container.loader
+        if loader is None or loader.main_section is None:
+            return True
+        sections = container.sections
+        if loader.main_section >= len(sections):
+            return True
+        sec = sections[loader.main_section]
+        sec_data = container.section_image(loader.main_section)
+        if sec_data is None:
+            return True
+        mo = loader.main_offset
+        if mo + 4 > len(sec_data):
+            return True
+        entry_val = struct.unpack_from(">I", sec_data, mo)[0]
+        return entry_val == 0xAAFE0700
+
     off = -1
     if app.rsrc:
         try:
@@ -100,41 +127,31 @@ def _app_pef(app: MacFile, data: bytes) -> tuple[bytes, int] | None:
             if entry is not None:
                 coff = cfrg_data_fork_offset(fork.raw(entry))
                 if (coff is not None and coff + 8 <= len(data)
-                        and data[coff:coff + 8] == b"Joy!peff"):
+                        and data[coff:coff + 8] == b"Joy!peff"
+                        and not _pef_entry_is_cppc(data, coff)):
                     off = coff
         except Exception:
             pass
     if off < 0:
         from ..pef import find_pef_container
         off = find_pef_container(data)
-    if off >= 0:
-        return data, off
-    if app.rsrc:
+        if off >= 0 and _pef_entry_is_cppc(data, off):
+            off = -1
+    if off < 0 and app.rsrc:
         from ..pef import find_pef_container
         try:
             fork = open_fork(app.rsrc)
-            for entry in fork.entries:
-                if entry.type != b"SHEL":
-                    continue
-                blob = fork.raw(entry)
-                roff = find_pef_container(blob)
-                if roff >= 0:
-                    return blob, roff
-            # Last resort: any PEF anywhere in the resource fork.  A fat
-            # app may keep its PEF fragment in a resource (Dcmp, Ncmp,
-            # hdi2, SHEL or any other type); if it also has 68k CODE the
-            # PEF is its PowerPC fragment, not a plug-in.  Only skip
-            # resources that are clearly containers for other code
-            # types: a 'CODE' resource holds 68k code, not a PEF.
             for entry in fork.entries:
                 if entry.type == b"CODE":
                     continue
                 blob = fork.raw(entry)
                 roff = find_pef_container(blob)
-                if roff >= 0:
+                if roff >= 0 and not _pef_entry_is_cppc(blob, roff):
                     return blob, roff
         except Exception:
             pass
+    if off >= 0:
+        return data, off
     return None
 
 
