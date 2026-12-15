@@ -826,11 +826,19 @@ class Runner:
                 table = self.system.sys_heap.new_ptr(4 * UNITS, clear=True)
                 self.mem.w32(lowmem.UTableBase, table)
                 self.mem.w16(lowmem.UnitNtryCnt, UNITS)
+            # A 68k CPU core for mixed-mode 68k<->PowerPC transitions.
+            # Built lazily on first mixed-mode call (see MixedModeManager).
+            self.cpu_68k: CPU | None = None
         else:
             self.machine = machine_for(process.system)
             self.cpu = self.machine.cpu
             self.layout = layout
             self.segments = SegmentLoader(self, layout)
+            # A PPC CPU core for mixed-mode PowerPC<->68k transitions.
+            self.cpu_ppc: CPU | None = None
+        # The Mixed Mode Manager, built on first use so PPC-only and
+        # 68k-only processes don't pay its cost unless they switch ISAs.
+        self.mixed_mode: MixedModeManager | None = None
         self.tb: Toolbox | None = None
         self.ctx = None
         self.holding = False
@@ -865,6 +873,29 @@ class Runner:
         self.thread_id: int | None = None   # its thread's, once it runs
         process.events.enabled = lambda: self.mem.r16(lowmem.SysEvtMask)
         process.heap.grow_zone = self.call_grow_zone
+
+    def _ensure_mixed_mode(self) -> MixedModeManager:
+        """Build both CPU cores and the MixedModeManager on first use.
+        Called from the $AAFE trap handler when a mode switch is needed."""
+        if self.mixed_mode is not None:
+            return self.mixed_mode
+        from ..mixed_mode import MixedModeManager
+        # Ensure both CPUs exist
+        if self.cpu_type == "ppc":
+            if self.cpu_68k is None:
+                from .cpu import CPU as CPU68K
+                self.cpu_68k = CPU68K(self.mem)
+            cpu_68k = self.cpu_68k
+            cpu_ppc = self.cpu
+        else:
+            if self.cpu_ppc is None:
+                from ..ppc.cpu import CPU as CPUPPC
+                self.cpu_ppc = CPUPPC(self.mem)
+            cpu_68k = self.cpu
+            cpu_ppc = self.cpu_ppc
+        mm = MixedModeManager(cpu_68k, cpu_ppc, self)
+        self.mixed_mode = mm
+        return mm
 
     @property
     def cycles(self) -> int:
