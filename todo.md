@@ -165,30 +165,28 @@ themselves are third-party and are not committed here.
   GIFmation now writes its registration file and runs in Demo Mode
   (3-frame animation limit), the correct unregistered behaviour.
 
-- [ ] **PPC `FindSymbol` cannot synthesize data symbols.** RealPlayer
+- [x] **PPC `FindSymbol` cannot synthesize data symbols.** RealPlayer
   G2 looks up `__gSLMGlobal`, a global struct in its SLMGlobal
   fragment, and dispatches methods through nested fields. A
   synthesized callable descriptor read as that struct faults;
   returning `fnfErr` makes it branch through the unwritten symbol
-  instead (PC 4). Either way it cannot initialise without the
-  fragment's own global. Sample: RealPlayer G2 (MacAddict_037,
-  now available under the magazine-disks collection).
-  Mitigated in `_find_symbol`: a `__`-prefixed name with no handler
-  now resolves to synthesized storage (`_dynamic_data_symbol_addr`):
-  heap blocks cached per name where the returned storage's words
-  point at one descriptor block holding `[method stub, toc]` at
-  +0/+4 and its own address everywhere else, and the stub block
-  holds the sc trap at +0 and the descriptor address elsewhere —
-  one shape serving both of the guest's call patterns (a three-hop
-  chain ending in a descriptor, and a field used as the descriptor
-  directly), so method calls are clean no-op returns and plain
-  reads/writes land in guest RAM. Re-tested against the sample:
-  RealPlayer now passes the SLMGlobal lookup and several method
-  dispatches, but the fragment's init routine never ran, so its
-  out-parameters stay null and it eventually branches through a
-  null descriptor field. It is not the fragment's own global (its
-  real contents are not invented). Tests in
-  `tests/test_ppc_imports.py`.
+  instead (PC 4). Sample: RealPlayer G2 (MacAddict_037, in the
+  magazine-disks collection). The real fragment (in Mac OS 8.6's
+  Shared Library Manager PPC) is a single 4-byte global starting
+  null, filled by the Library Manager at runtime, so macrt
+  synthesizes that runtime state instead of loading the fragment:
+  in `_find_symbol` a `__`-prefixed name with no handler resolves to
+  synthesized storage (`_dynamic_data_symbol_addr`) shaped for both
+  of the guest's call patterns (a three-hop chain ending in a
+  descriptor, and a field used as the descriptor directly), and the
+  generic method stub (`_dynamic_method_result`) fills the init and
+  query out-pointers and returns a fresh object on dispatch, whose
+  fields lead back to the descriptor. Status calls keep the bare 0.
+  Re-tested against the sample: RealPlayer passes the SLMGlobal
+  lookup and dispatches, builds its File/Edit menus, and reaches its
+  OS-version check, showing "This version of the Mac Operating
+  System is not supported." on the `ppc` model with no faults and no
+  unimplemented imports. Tests in `tests/test_ppc_imports.py`.
 
 ## Task list
 

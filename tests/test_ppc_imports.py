@@ -93,6 +93,55 @@ def test_find_symbol_hands_back_storage_for_a_data_symbol():
     assert mem.r32(0x3000) == block
 
 
+def test_dynamic_method_stub_fills_the_init_out_pointer():
+    """RealPlayer's SLMGlobal init call passes this in r3 and the
+    address of its object variable in r4, expecting the object stored
+    through r4; its query call passes r4 null and expects a result
+    block whose +4 word is the object.  A bare 0 left the variable
+    null until a dispatch branched through a null descriptor field.
+    Status calls (small code in r3, a size in r4) keep the bare 0 and
+    write nothing."""
+    t, cpu, mem, proc = _runner()
+    assert _find_symbol(t, cpu) == 0
+    block = mem.r32(0x3000)
+    descriptor = mem.r32(block)
+    stub = mem.r32(descriptor)
+    info = proc.ppc_stub_map[stub]
+    assert info.name == "__gSLMGlobal#method"
+    # Init shape: this in r3, out-pointer in r4.
+    init = _Cpu({3: descriptor, 4: 0x14000, 5: 0x15000})
+    assert dispatch_import(t, init, info) == 0
+    assert mem.r32(0x14000) == descriptor
+    # Fallback init shape: r3 spent (0), stack buffer in r5.
+    mem.w32(0x14000, 0)
+    fallback = _Cpu({3: 0, 4: 0x14000, 5: 0x15000})
+    assert dispatch_import(t, fallback, info) == 0
+    assert mem.r32(0x14000) == descriptor
+    # Dispatch shape: this in r3, small code in r4.  A fresh object
+    # comes back (callers keep it, dispatch on its fields, and may
+    # dispose of it, so it is neither the descriptor nor the storage
+    # block); its first field is the storage block, whose fields are
+    # the descriptor.
+    dispatch = _Cpu({3: descriptor, 4: 0x60, 5: 0x15000})
+    obj = dispatch_import(t, dispatch, info)
+    assert obj and obj not in (descriptor, block)
+    assert mem.r32(obj) == block
+    assert mem.r32(block + 0xC) == descriptor
+    # Status shape: code in r3, size in r4 -- no write through the size.
+    mem.w32(0x100000, 0x1234)
+    status = _Cpu({3: 0x78, 4: 0x100000, 5: 5})
+    assert dispatch_import(t, status, info) == 0
+    assert mem.r32(0x100000) == 0x1234
+    # Query shape: r4 null, variable address in r5.  The result block's
+    # +4 word is the object the caller dispatches on.
+    mem.w32(0x14000, 0)
+    query = _Cpu({3: 0x34, 4: 0, 5: 0x14000})
+    result = dispatch_import(t, query, info)
+    assert result == block
+    assert mem.r32(result + 4) == descriptor
+    assert mem.r32(0x14000) == descriptor
+
+
 def test_a_data_import_gets_a_slab_its_fields_fit_in():
     """__gSLMGlobal's fields at +0x10/+0x74 were past the 64 bytes a
     data import got, so writes there landed in the next import."""

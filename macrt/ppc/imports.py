@@ -947,7 +947,8 @@ def _dynamic_data_symbol_addr(t, name):
     everywhere else, and the returned storage's words all point at
     the descriptor block.  Every hop of either pattern lands in real
     guest RAM and ends at the generic method stub, whose by-name
-    dispatch returns 0; plain reads/writes land in RAM too.  It is
+    dispatch returns 0 and fills simple out-pointers (see
+    _dynamic_method_result); plain reads/writes land in RAM too.  It is
     not the fragment's own global -- nothing here invents its real
     contents -- but the app can initialise and use the storage, and
     its compiled access patterns resolve."""
@@ -3540,6 +3541,62 @@ def _trace_enabled() -> bool:
     return bool(os.environ.get("MACRT_PPC_TRACE"))
 
 
+def _dynamic_method_result(t, cpu, info: ImportInfo) -> int | None:
+    """Result for a synthesized data symbol's generic method stub, or
+    None when ``info`` is not one.  The stub stands in for the missing
+    fragment's methods, which return a status in r3 and fill simple
+    out-pointers: RealPlayer's init call (this in r3, the address of
+    its global-object variable in r4) expects the synthesized object
+    stored through r4, its query call (r4 null, the variable's
+    address in r5) expects a result block whose +4 word is that
+    object, which it then dispatches on, and a dispatch on the object
+    (this in r3, a small code in r4) expects an object back, since
+    callers keep the result and dispatch on its fields.  Returning a
+    bare 0 left the variable null, so a later dispatch branched
+    through a null descriptor field.  Calls that pass a small code in
+    r3 with a size in r4 are status calls: they keep the bare 0 and
+    nothing is written through the size."""
+    if info.library or not info.name.endswith("#method"):
+        return None
+    cache = getattr(t.process, "ppc_dynamic_data_symbols", None) or {}
+    block = cache.get(info.name[:-len("#method")])
+    if not block:
+        return None
+    descriptor = t.mem.r32(block)
+
+    def fill(ptr):
+        if 0x1000 <= ptr < 0x1000000 and t.mem.r32(ptr) == 0:
+            t.mem.w32(ptr, descriptor)
+
+    this_arg = _arg(cpu, 1)
+    arg4 = _arg(cpu, 2)
+    arg5 = _arg(cpu, 3)
+    if this_arg in (descriptor, block):
+        # A dispatch (small code in r4) returns a fresh object whose
+        # fields lead back to the descriptor: callers keep the result
+        # as the object, dispatch on its fields, and may dispose of
+        # it, so it must not be the descriptor block itself -- guest
+        # cleanup writes through the result and would corrupt the
+        # descriptor the next dispatch reads.  An init call (a
+        # variable address in r4) fills the variable instead.
+        if arg4 < 0x10000:
+            obj = t.process.heap.new_ptr(4096, clear=True)
+            if not obj:
+                return this_arg
+            for at in range(obj, obj + 4096, 4):
+                t.mem.w32(at, block)
+            return obj
+        fill(arg4)
+        return 0
+    if this_arg == 0 and arg4 >= 0x10000 and arg5 >= 0x1000:
+        fill(arg4)
+        return 0
+    if this_arg < 0x10000 and arg4 == 0 and arg5 >= 0x1000:
+        fill(arg5)
+        return block
+    return 0
+
+
 def dispatch_import(t, cpu, info: ImportInfo) -> int | None:
     """Call the import at a synthesized stub.  ``t`` is the Runner.
     Returns the value for r3, or None to stop the run cleanly."""
@@ -3551,6 +3608,12 @@ def dispatch_import(t, cpu, info: ImportInfo) -> int | None:
               flush=True)
     handler = HANDLERS.get(info.name)
     if handler is None:
+        dynamic = _dynamic_method_result(t, cpu, info)
+        if dynamic is not None:
+            if _trace_enabled():
+                print(f"PPCRESULT {info.library}:{info.name} -> {dynamic}",
+                      flush=True)
+            return dynamic & 0xFFFFFFFF
         seen = getattr(t.process, "ppc_import_seen", None)
         if seen is None:
             seen = t.process.ppc_import_seen = set()
