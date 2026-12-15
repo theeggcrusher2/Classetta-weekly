@@ -2964,6 +2964,31 @@ def _lm_get_cur_ap_ref_num(t, cpu):
     return t.mem.r16(lowmem.CurApRefNum)
 
 
+def _lm_set_cur_activate(t, cpu):
+    # LMSetCurActivate(activate): which window gets the activate event
+    from ..toolbox import lowmem
+    t.mem.w32(lowmem.CurActivate, _arg(cpu, 1))
+    return 0
+
+
+def _iumag_pstring(t, cpu):
+    from ..m68k.glue_intl import IUMagPString
+    return IUMagPString(t, _arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3),
+                        _arg(cpu, 4), _arg(cpu, 5)) & 0xFFFF
+
+
+def _back_pat(t, cpu):
+    from ..m68k.glue_quickdraw import BackPat
+    BackPat(t, _arg(cpu, 1))
+    return 0
+
+
+def _get_max_device(t, cpu):
+    # GetMaxDevice() -> main GDevice handle; macrt has one screen, so
+    # returning 0 is fine for apps that just check it's non-nil.
+    return 0
+
+
 def _get_wmgr_port(t, cpu):
     # GetWMgrPort() -> GrafPtr: InterfaceLib returns the port itself
     # (the 68k trap writes it through an out-pointer). Returning 0 made
@@ -3588,6 +3613,8 @@ HANDLERS = {
     "TruncString": _trunc_string, "LMGetHiliteMode": _lm_get_hilite_mode,
     "LMSetHiliteMode": _lm_set_hilite_mode, "PaintRgn": _paint_rgn,
     "LMGetDAStrings": _lm_get_da_strings, "LMGetCurApRefNum": _lm_get_cur_ap_ref_num,
+    "LMSetCurActivate": _lm_set_cur_activate, "IUMagPString": _iumag_pstring,
+    "BackPat": _back_pat, "GetMaxDevice": _get_max_device,
     "PaintRoundRect": _paint_round_rect,
     "SetOutlinePreferred": _set_outline_preferred,
     "StringWidth": _string_width, "GetMenuItemText": _get_menu_item_text,

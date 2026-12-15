@@ -926,3 +926,45 @@ def test_lm_get_da_strings_is_bound():
     mem.w32(lowmem.DAStrings, 0xABCD0)
     t = SimpleNamespace(mem=mem)
     assert _lm_get_da_strings(t, _Cpu({})) == 0xABCD0
+
+
+def test_lm_set_cur_activate_and_iumag_pstring_are_bound():
+    """SmartScore 2.0.2 Demo asked for LMSetCurActivate and IUMagPString;
+    they write to lowmem and delegate to the Intl glue respectively."""
+    from macrt.ppc.imports import (_iumag_pstring, _lm_set_cur_activate)
+    from macrt.toolbox import lowmem
+
+    mem = _ByteMem()
+    t = SimpleNamespace(mem=mem)
+
+    assert _lm_set_cur_activate(t, _Cpu({3: 0x12340})) == 0
+    assert mem.r32(lowmem.CurActivate) == 0x12340
+
+    seen = []
+    import macrt.m68k.glue_intl as intl
+    saved = intl.IUMagPString
+    intl.IUMagPString = lambda t, a, b, alen, blen, itl2: seen.append(
+        (a, b, alen, blen, itl2)) or 3
+    try:
+        assert _iumag_pstring(t, _Cpu({3: 0x1000, 4: 0x2000, 5: 5, 6: 7, 7: 0x3000})) == 3
+        assert seen == [(0x1000, 0x2000, 5, 7, 0x3000)]
+    finally:
+        intl.IUMagPString = saved
+
+
+def test_back_pat_and_get_max_device_are_bound():
+    """SmartScore 2.0.2 Demo asked for BackPat and GetMaxDevice;
+    BackPat delegates to QuickDraw, GetMaxDevice returns 0."""
+    import macrt.m68k.glue_quickdraw as qd
+    from macrt.ppc.imports import (_back_pat, _get_max_device)
+
+    seen = []
+    saved = qd.BackPat
+    qd.BackPat = lambda t, p: seen.append(p) or None
+    try:
+        tt = SimpleNamespace()
+        assert _back_pat(tt, _Cpu({3: 0x1000})) == 0
+        assert seen == [0x1000]
+        assert _get_max_device(tt, _Cpu({})) == 0
+    finally:
+        qd.BackPat = saved
