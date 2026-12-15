@@ -12,8 +12,8 @@ import struct
 import pytest
 
 from macrt.pef import (PefContainer, PefError, PefLoader, PefRelocSection,
-                       cfrg_data_fork_offset, relocate_section,
-                       unpack_pattern)
+                       cfrg_data_fork_offset, find_pef_container,
+                       relocate_section, unpack_pattern)
 
 
 def _container() -> bytes:
@@ -207,3 +207,26 @@ def test_cfrg_data_fork_offset():
     struct.pack_into(">I", cfrg, 36, 1)         # location: resource
     assert cfrg_data_fork_offset(bytes(cfrg)) is None
     assert cfrg_data_fork_offset(b"") is None
+
+
+def _stray_pef_header() -> bytes:
+    """A 'Joy!peff' whose header fields are mid-instruction garbage,
+    the shape BBEdit Lite 4.6 carries inside its 68k code: format and
+    reserved words nonzero, section count past any real container."""
+    return struct.pack(">4s4s4sIIIIIHHI", b"Joy!", b"peff", b"pwpc",
+                       1088622467, 0, 0, 0, 3733064223, 47128, 897,
+                       2965927) + bytes(200)
+
+
+def test_find_pef_container_finds_a_plain_container():
+    assert find_pef_container(_container()) == 0
+    assert find_pef_container(b"junk" + _container()) == 4
+
+
+def test_find_pef_container_skips_a_stray_magic():
+    stray = _stray_pef_header()
+    blob = stray + _container()
+    assert find_pef_container(blob) == len(stray)
+    # A fork whose only magic is the stray has no PEF at all.
+    assert find_pef_container(b"code " + stray) == -1
+    assert find_pef_container(b"no fragment here") == -1

@@ -55,6 +55,71 @@ def pef_container_offset(data: bytes) -> int:
     return data.find(PEF_MAGIC)
 
 
+def _is_plausible_pef(data: bytes, off: int) -> bool:
+    """Whether the ``Joy!peff`` at ``off`` heads a real container.
+
+    A magic found by scanning can be a stray inside 68k code or data:
+    BBEdit Lite 4.6 carries one at data-fork offset 19797 whose header
+    fields are mid-instruction garbage (47128 sections, terabyte
+    sizes), and taking it at face value sends the loader looking for
+    heap room for a span no Mac ever held.  A real container has the
+    'pwpc' architecture and format version 1, a bounded section count
+    with the instantiated count inside it and the reserved word zero,
+    known section kinds whose packed bytes fit before the fork ends,
+    and a loader section whose entry points and import tables parse.
+    """
+    if off + PEF_CONTAINER_HEADER_SIZE > len(data):
+        return False
+    (_tag1, _tag2, arch, fmt_ver, _dts, _old_def, _old_imp, _cur,
+     sec_count, inst_count, reserved) = struct.unpack_from(
+        ">4s4s4sIIIIIHHI", data, off)
+    if arch != b"pwpc" or fmt_ver != 1 or reserved != 0:
+        return False
+    if not 1 <= sec_count <= 64 or inst_count > sec_count:
+        return False
+    try:
+        container = PefContainer(data[off:])
+    except Exception:
+        return False
+    if container.loader is None or not container.code_sections():
+        return False
+    remaining = len(data) - off
+    for sec in container.sections:
+        if sec.section_kind > SECTION_KIND_EXECUTABLE_DATA:
+            return False
+        if sec.container_offset + sec.packed_size > remaining:
+            return False
+    loader = container.loader
+    for index in (loader.main_section, loader.init_section,
+                  loader.term_section):
+        if index < -1 or index >= len(container.sections):
+            return False
+    try:
+        container.imported_libraries()
+        container.imported_symbols()
+    except Exception:
+        return False
+    return True
+
+
+def find_pef_container(data: bytes) -> int:
+    """Offset of the first plausible PEF container in ``data``, or -1.
+
+    Like :func:`pef_container_offset`, but skips stray ``Joy!peff``
+    magics inside other code or data (see :func:`_is_plausible_pef`).
+    Use this when scanning a fork of unknown contents; a 'cfrg'
+    resource that names its fragment's offset needs no scan at all.
+    """
+    at = 0
+    while True:
+        off = data.find(PEF_MAGIC, at)
+        if off < 0:
+            return -1
+        if _is_plausible_pef(data, off):
+            return off
+        at = off + 1
+
+
 def cfrg_data_fork_offset(cfrg: bytes) -> int | None:
     """The data-fork offset a 'cfrg' resource names for its pwpc
     fragment, or None.  CFM locates the fragment by this offset, not
@@ -816,6 +881,7 @@ __all__ = [
     "LoadedPef",
     "data_fork_is_pef",
     "pef_container_offset",
+    "find_pef_container",
     "unpack_pattern",
     "relocate_section",
     "PEF_MAGIC",

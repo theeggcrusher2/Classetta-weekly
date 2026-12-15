@@ -525,7 +525,7 @@ class Display(QObject):
         # guest memory at their preferred addresses.
         if self.config.cpu_type == "ppc" and app is not None:
             from macrt.pef import (PefContainer, PefLoader,
-                                   cfrg_data_fork_offset, pef_container_offset)
+                                   cfrg_data_fork_offset, find_pef_container)
             from macrt.ppc.imports import build_import_space, import_space_size
             try:
                 data = bytes(app.data)
@@ -547,7 +547,11 @@ class Display(QObject):
                     except Exception:
                         pass
                 if off < 0:
-                    off = pef_container_offset(data)
+                    # Scan, but only accept a plausible container: a
+                    # stray magic inside 68k code (BBEdit Lite 4.6)
+                    # parses to garbage sections and a span no heap
+                    # could ever hold.
+                    off = find_pef_container(data)
                 if off < 0 and app.rsrc:
                     # Some apps keep their PEF in a resource fork
                     # resource (type 'SHEL', id 0 in System Sculptor
@@ -555,7 +559,7 @@ class Display(QObject):
                     # fork.  The container's own offsets are relative
                     # to its start either way.
                     rsrc = bytes(app.rsrc)
-                    roff = pef_container_offset(rsrc)
+                    roff = find_pef_container(rsrc)
                     if roff >= 0:
                         data, off = rsrc, roff
                 if off < 0:
