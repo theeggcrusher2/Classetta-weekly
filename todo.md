@@ -28,8 +28,9 @@ themselves are third-party and are not committed here.
   writing an out-pointer, `LMGetROM85`, `SetWinColor`, `HasDepth` and
   `GetCurrentProcess` delegate to the 68k glue, and
   `LMGetSFSaveDisk`/`LMSetSFSaveDisk` read and write the switched
-  low-memory world. Samples from MacAddict 041-044; regression tests
-  in `tests/test_ppc_imports.py`.
+  low-memory world; `DILoad`, `GetTime`, `ObscureCursor`, `DrawDialog`,
+  `PtInRect` and `PBGetFCBInfoSync` were bound too. Samples from
+  MacAddict 041-049; regression tests in `tests/test_ppc_imports.py`.
 
 - [x] **A plug-in PEF inside a resource fork was loaded as the
   application.** A whole-fork PEF scan found a codec plug-in
