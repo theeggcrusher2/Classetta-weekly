@@ -3030,6 +3030,40 @@ def _draw_dialog(t, cpu):
     return 0
 
 
+def _paint_behind(t, cpu):
+    from ..m68k.glue_windows import PaintBehind
+    PaintBehind(t, _arg(cpu, 1), _arg(cpu, 2))
+    return 0
+
+
+def _calc_vis_behind(t, cpu):
+    from ..m68k.glue_windows import CalcVisBehind
+    CalcVisBehind(t, _arg(cpu, 1), _arg(cpu, 2))
+    return 0
+
+
+def _get_new_mbar(t, cpu):
+    from ..m68k.glue_menus import GetNewMBar
+    return GetNewMBar(t, _arg(cpu, 1))
+
+
+def _set_menu_bar(t, cpu):
+    from ..m68k.glue_menus import SetMenuBar
+    SetMenuBar(t, _arg(cpu, 1))
+    return 0
+
+
+def _munger(t, cpu):
+    from ..m68k.glue_utilities import Munger
+    return Munger(t, _arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3), _arg(cpu, 4),
+                  _arg(cpu, 5), _arg(cpu, 6)) & 0xFFFFFFFF
+
+
+def _get_tool_trap_address(t, cpu):
+    from ..m68k.glue_os import GetTrapAddress
+    return GetTrapAddress(t, _arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3))
+
+
 def _pt_in_rect(t, cpu):
     from ..m68k.glue_quickdraw import PtInRect
     return 1 if PtInRect(t, _point_value(cpu, 1), _rect(t, cpu, 2)) else 0
@@ -3517,6 +3551,9 @@ HANDLERS = {
     "LineTo": _line_to, "DisposeRgn": _dispose_rgn, "GetCIcon": _get_cicon,
     "GetForeColor": _get_fore_color, "GetBackColor": _get_back_color,
     "RGBBackColor": _rgb_back_color, "HiliteWindow": _hilite_window,
+    "PaintBehind": _paint_behind, "CalcVisBehind": _calc_vis_behind,
+    "GetNewMBar": _get_new_mbar, "SetMenuBar": _set_menu_bar,
+    "Munger": _munger, "GetToolTrapAddress": _get_tool_trap_address,
     "RectRgn": _rect_rgn, "SectRgn": _sect_rgn, "GetPenState": _get_pen_state,
     "FrameRect": _frame_rect, "GetClip": _get_clip,
     "RectInRgn": _rect_in_rgn, "SetEmptyRgn": _set_empty_rgn,

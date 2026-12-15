@@ -839,3 +839,78 @@ def test_bit_and_bit_shift_empty_rect_equal_rect_are_bound():
     assert _bit_shift(t, _Cpu({3: 0x000000FF, 4: 4})) == 0xFF0
     assert _empty_rect(t, _Cpu({3: 0x1000})) == 1
     assert _equal_rect(t, _Cpu({3: 0x1010, 4: 0x1020})) == 1
+
+
+def test_paint_behind_and_calc_vis_behind_are_bound():
+    """Butterflies are Geeky asked for PaintBehind and CalcVisBehind;
+    they delegate to the Window Manager glue like the A-line traps."""
+    from macrt.m68k.glue_windows import PaintBehind, CalcVisBehind
+    from macrt.ppc.imports import (_paint_behind, _calc_vis_behind)
+    from macrt.toolbox.types import Rect
+
+    seen = []
+    t = SimpleNamespace()
+
+    monkeypatch = None
+    import macrt.m68k.glue_windows as windows
+    saved_pb = windows.PaintBehind
+    saved_cv = windows.CalcVisBehind
+    windows.PaintBehind = lambda t, s, c: seen.append(("paint", s, c)) or None
+    windows.CalcVisBehind = lambda t, s, c: seen.append(("calcvis", s, c)) or None
+    try:
+        assert _paint_behind(t, _Cpu({3: 0x1000, 4: 0x2000})) == 0
+        assert _calc_vis_behind(t, _Cpu({3: 0x3000, 4: 0x4000})) == 0
+        assert seen == [("paint", 0x1000, 0x2000), ("calcvis", 0x3000, 0x4000)]
+    finally:
+        windows.PaintBehind = saved_pb
+        windows.CalcVisBehind = saved_cv
+
+
+def test_get_new_mbar_is_bound():
+    """LimeWire Shareware Install asked for GetNewMBar; it returns a
+    menu-bar handle from the Menu Manager glue."""
+    import macrt.m68k.glue_menus as menus
+    from macrt.ppc.imports import _get_new_mbar
+
+    seen = []
+    saved = menus.GetNewMBar
+    menus.GetNewMBar = lambda t, mid: seen.append(mid) or 0x12340
+    try:
+        tt = SimpleNamespace()
+        assert _get_new_mbar(tt, _Cpu({3: 0x7FFE})) == 0x12340
+        assert seen == [0x7FFE]
+    finally:
+        menus.GetNewMBar = saved
+
+
+def test_set_menu_bar_munger_get_tool_trap_address_are_bound():
+    """LimeWire Shareware Install asked for these three; they reach the
+    Menu Manager, TextEdit and OS glue respectively."""
+    import macrt.m68k.glue_menus as menus
+    import macrt.m68k.glue_utilities as utilities
+    import macrt.m68k.glue_os as glue_os
+    from macrt.ppc.imports import (_set_menu_bar, _munger,
+                                   _get_tool_trap_address)
+
+    seen = []
+    saved_sm = menus.SetMenuBar
+    saved_mu = utilities.Munger
+    saved_gt = glue_os.GetTrapAddress
+    menus.SetMenuBar = lambda t, h: seen.append(("menu", h))
+    utilities.Munger = lambda t, h, off, p1, l1, p2, l2: seen.append(
+        ("munger", h, off, p1, l1, p2, l2)) or 3
+    glue_os.GetTrapAddress = lambda t, num, new, toolbox: seen.append(
+        ("trap", num, new, toolbox)) or 0x4080
+    try:
+        tt = SimpleNamespace()
+        assert _set_menu_bar(tt, _Cpu({3: 0x1000})) == 0
+        assert _munger(tt, _Cpu({3: 0x2000, 4: 0, 5: 0x3000, 6: 4,
+                                 7: 0x4000, 8: 2})) == 3
+        assert _get_tool_trap_address(tt, _Cpu({3: 0xA900, 4: 1, 5: 0})) == 0x4080
+        assert seen == [("menu", 0x1000),
+                        ("munger", 0x2000, 0, 0x3000, 4, 0x4000, 2),
+                        ("trap", 0xA900, 1, 0)]
+    finally:
+        menus.SetMenuBar = saved_sm
+        utilities.Munger = saved_mu
+        glue_os.GetTrapAddress = saved_gt

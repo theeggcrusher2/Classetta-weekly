@@ -120,6 +120,15 @@ def _app_pef(app: MacFile, data: bytes) -> tuple[bytes, int] | None:
                 roff = find_pef_container(blob)
                 if roff >= 0:
                     return blob, roff
+            # Last resort: any PEF anywhere in the resource fork.  Only
+            # reached when the app has no CODE (else it would already run
+            # as 68k), so a plug-in PEF can't be mistaken for the app.
+            if not has_code(app):
+                for entry in fork.entries:
+                    blob = fork.raw(entry)
+                    roff = find_pef_container(blob)
+                    if roff >= 0:
+                        return blob, roff
         except Exception:
             pass
     return None
