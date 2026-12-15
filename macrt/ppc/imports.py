@@ -2993,6 +2993,29 @@ def _get_current_process(t, cpu):
     return GetCurrentProcess(t, _arg(cpu, 1)) & 0xFFFF
 
 
+def _obscure_cursor(t, cpu):
+    from ..m68k.glue_quickdraw import ObscureCursor
+    ObscureCursor(t)
+    return 0
+
+
+def _draw_dialog(t, cpu):
+    from ..m68k.glue_dialogs import DrawDialog
+    DrawDialog(t, _arg(cpu, 1))
+    return 0
+
+
+def _pt_in_rect(t, cpu):
+    from ..m68k.glue_quickdraw import PtInRect
+    return 1 if PtInRect(t, _point_value(cpu, 1), _rect(t, cpu, 2)) else 0
+
+
+def _pb_get_fcb_info_sync(t, cpu):
+    from ..m68k.glue_files import _get_fcb_info
+    _get_fcb_info(t, _arg(cpu, 1))
+    return 0
+
+
 def _paint_rgn(t, cpu):
     # PaintRgn(rgnHandle): fill with the pen pattern (no glue trap;
     # goes through the same region painter the shape verbs use).
@@ -3399,6 +3422,9 @@ HANDLERS = {
     "GetTrapAddress": _get_trap_address, "NGetTrapAddress": _get_trap_address,
     "DrawString": _draw_string, "SetPt": _set_pt, "GetKeys": _get_keys,
     "GetPort": _get_port, "SetPort": _set_port,
+    "ObscureCursor": _obscure_cursor, "DrawDialog": _draw_dialog,
+    "PtInRect": _pt_in_rect, "PBGetFCBInfoSync": _pb_get_fcb_info_sync,
+    "DILoad": _no_op, "GetTime": _get_date_time,
     "GetWMgrPort": _get_wmgr_port, "GetCWMgrPort": _get_cwmgr_port,
     "LMGetROM85": _lm_get_rom85, "LMSetROM85": _lm_set_rom85,
     "SetWinColor": _set_win_color, "HasDepth": _has_depth,

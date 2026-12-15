@@ -25,7 +25,7 @@ from macrt.ppc.imports import (DATA_SYMBOL_SIZE, ImportInfo, _ae_create_desc,
                                _test_device_attribute, build_import_space,
                                dispatch_import, import_space_size,
                                parse_routine_descriptor_entry)
-from macrt.toolbox.types import Point
+from macrt.toolbox.types import Point, Rect
 
 
 class _Mem:
@@ -747,3 +747,47 @@ def test_lm_get_and_set_sf_save_disk_use_the_world():
     assert _lm_set_sf_save_disk(t, _Cpu({3: 0xFFFFFFF3})) == 0  # -13
     assert words[lowmem.SFSaveDisk] == 0xFFF3
     assert _lm_get_sf_save_disk(t, _Cpu({})) == -13
+
+
+def test_four_more_imports_delegate(monkeypatch):
+    """ArtLine 3.5.9 and Suitcase 9 Trial asked for these four and got
+    zero; they now reach the same 68k glue as the A-line traps."""
+    import struct
+
+    import macrt.m68k.glue_dialogs as dialogs
+    import macrt.m68k.glue_files as files
+    import macrt.m68k.glue_quickdraw as quickdraw
+    from macrt.ppc.imports import (_draw_dialog, _obscure_cursor,
+                                   _pb_get_fcb_info_sync, _pt_in_rect)
+    seen = []
+    monkeypatch.setattr(quickdraw, "ObscureCursor", lambda t: seen.append("obscure"))
+    monkeypatch.setattr(dialogs, "DrawDialog", lambda t, p: seen.append(("dialog", p)))
+    monkeypatch.setattr(quickdraw, "PtInRect", lambda t, pt, r: seen.append(("pt", pt, r)) or True)
+    monkeypatch.setattr(files, "_get_fcb_info", lambda t, pb: seen.append(("fcb", pb)))
+    class _RectMem(_ByteMem):
+        def r_rect(self, addr):
+            return Rect(*struct.unpack_from(">hhhh", self.b, addr))
+
+    mem = _RectMem()
+    mem.write(0x1000, struct.pack(">hhhh", 0, 0, 10, 10))
+    t = SimpleNamespace(mem=mem)
+    assert _obscure_cursor(t, _Cpu({})) == 0
+    assert _draw_dialog(t, _Cpu({3: 0x2000})) == 0
+    assert _pt_in_rect(t, _Cpu({3: 0x00030003, 4: 0x1000})) == 1
+    assert _pb_get_fcb_info_sync(t, _Cpu({3: 0x3000})) == 0
+    assert seen == ["obscure", ("dialog", 0x2000),
+                    ("pt", Point(3, 3), Rect(0, 0, 10, 10)), ("fcb", 0x3000)]
+
+
+def test_diload_and_get_time_are_bound():
+    """ArtLine 3.5.9 asks for DILoad (the International Utilities'
+    string-loading setup, a no-op with macrt's US tables) and GetTime
+    (the same Mac seconds the DateTime trap writes)."""
+    import time
+
+    from macrt.ppc.imports import _get_date_time, _no_op
+    mem = _ByteMem()
+    t = SimpleNamespace(mem=mem)
+    assert _no_op(t, _Cpu({})) == 0
+    assert _get_date_time(t, _Cpu({3: 0x2000})) == 0
+    assert mem.r32(0x2000) == (int(time.time()) + 2082844800) & 0xFFFFFFFF
