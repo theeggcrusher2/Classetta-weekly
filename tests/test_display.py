@@ -1075,8 +1075,15 @@ def test_app_pef_ignores_plugin_resources():
     from test_pef import _container
 
     pef = _container()
-    plugin = SimpleNamespace(data=b"", rsrc=build_fork([Resource(b"Dcmp", 240, pef)]))
+    # A fat app with its own CODE: a plug-in PEF (Dcmp) in its resource
+    # fork is ignored because the app runs its CODE instead.
+    plugin = SimpleNamespace(data=b"", rsrc=build_fork([Resource(b"CODE", 0, b"\x4e\x80\x00\x20"),
+                                                        Resource(b"Dcmp", 240, pef)]))
     assert _app_pef(plugin, b"") is None
+    # A PPC-only app with no CODE: any PEF in its resource fork is its
+    # fragment (LimeWire Shareware Install: cfrg offset bad, PEF in fork).
+    plugin_only = SimpleNamespace(data=b"", rsrc=build_fork([Resource(b"Dcmp", 240, pef)]))
+    assert _app_pef(plugin_only, b"") == (pef, 0)
     shel = SimpleNamespace(data=b"", rsrc=build_fork([Resource(b"SHEL", 0, pef)]))
     assert _app_pef(shel, b"") == (pef, 0)
     plain = SimpleNamespace(data=b"junk" + pef, rsrc=b"")
