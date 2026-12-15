@@ -914,3 +914,15 @@ def test_set_menu_bar_munger_get_tool_trap_address_are_bound():
         menus.SetMenuBar = saved_sm
         utilities.Munger = saved_mu
         glue_os.GetTrapAddress = saved_gt
+
+
+def test_lm_get_da_strings_is_bound():
+    """Marathon Rubicon Freeware asked for LMGetDAStrings; it returns the
+    handle stored at lowmem $AA0."""
+    from macrt.ppc.imports import _lm_get_da_strings
+    from macrt.toolbox import lowmem
+
+    mem = _ByteMem()
+    mem.w32(lowmem.DAStrings, 0xABCD0)
+    t = SimpleNamespace(mem=mem)
+    assert _lm_get_da_strings(t, _Cpu({})) == 0xABCD0

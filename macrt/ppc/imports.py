@@ -2952,6 +2952,12 @@ def _lm_set_hilite_mode(t, cpu):
     return 0
 
 
+def _lm_get_da_strings(t, cpu):
+    # LMGetDAStrings() -> handle to the DAStrings array at lowmem $AA0
+    from ..toolbox import lowmem
+    return t.mem.r32(lowmem.DAStrings)
+
+
 def _get_wmgr_port(t, cpu):
     # GetWMgrPort() -> GrafPtr: InterfaceLib returns the port itself
     # (the 68k trap writes it through an out-pointer). Returning 0 made
@@ -3575,6 +3581,7 @@ HANDLERS = {
     "Draw1Control": _draw_1_control, "PlotCIconHandle": _plot_cicon_handle,
     "TruncString": _trunc_string, "LMGetHiliteMode": _lm_get_hilite_mode,
     "LMSetHiliteMode": _lm_set_hilite_mode, "PaintRgn": _paint_rgn,
+    "LMGetDAStrings": _lm_get_da_strings,
     "PaintRoundRect": _paint_round_rect,
     "SetOutlinePreferred": _set_outline_preferred,
     "StringWidth": _string_width, "GetMenuItemText": _get_menu_item_text,
