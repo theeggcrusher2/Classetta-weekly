@@ -3556,6 +3556,9 @@ HANDLERS = {
     "GetParamText": _get_param_text,
     "GetDialogWindow": _get_dialog_window,
     "CFBundleGetMainBundle": _cf_bundle_get_main_bundle,
+    # Font Manager
+    "FMGetNextFontFamily": _no_op,
+    "FMGetFontFamilyName": _no_op,
     # UPP creation routines (CarbonLib)
     "UCCreateTextBreakLocator": _upp_creator,
     "NewThreadEntryUPP": _upp_creator,
