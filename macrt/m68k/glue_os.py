@@ -1386,17 +1386,15 @@ def MixedModeMagic(t, word):
     cpu = t.cpu
     mem = t.mem
     pc = cpu.pc
-    # The routine descriptor starts right after $AAFE.  A plain 68k
-    # routine descriptor is 6 bytes (address + flags); a selector-based
-    # one has a flags word, count word, then that many 4-byte entries
-    # and a final flags word.  Read the flags at pc to pick the size.
-    flags = mem.r16(pc)
+    # The routine descriptor right after $AAFE is:
+    #   4-byte routine address, then 2-byte flags.
+    #   Bit 15 of flags clear: plain 68k routine descriptor (8 bytes total
+    #   including $AAFE).  Bit 15 set: selector-based descriptor with a
+    #   2-byte count word followed by that many 4-byte entries.
+    flags = mem.r16(pc + 4)
     if flags & 0x8000:
-        count = mem.r16(pc + 2)
-        cpu.pc = (pc + 4 + 4 * count) & cpu.mask
+        count = mem.r16(pc + 6)
+        cpu.pc = (pc + 8 + 4 * count) & cpu.mask
     else:
-        # MacPython20b1's descriptor here is $AAFE + flags(2) +
-        # address(4) + reserved(4) + selector(2) + more(2) = 16 bytes
-        # total; skip past it.
-        cpu.pc = (pc + 14) & cpu.mask
+        cpu.pc = (pc + 6) & cpu.mask
     cpu.set_d(0, 0)
