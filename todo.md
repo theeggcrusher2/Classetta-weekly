@@ -6,6 +6,41 @@ themselves are third-party and are not committed here.
 
 ## Fixed
 
+- [x] **A stray `Joy!peff` in 68k code was taken for a PEF fragment.**
+  Scanning a fork for the first magic hit BBEdit Lite 4.6's data-fork
+  stray at offset 19797, whose garbage header named 47128 sections and
+  a terabyte span. `find_pef_container()` now validates architecture,
+  format, section bounds and import tables before accepting a hit.
+  Sample: BBEdit Lite 4.6 (MacAddict 041) loads its resource-fork PEF
+  on `ppc` and quits cleanly. Regression tests in `tests/test_pef.py`.
+
+- [x] **Two unnamed OS traps were called through null low-memory
+  vectors.** BBEdit Lite 4.6 on a non-HFS volume calls trap `$A0BF`
+  through `$6FC`, and MACAST Lite 2.1 calls `$A0C0` through `$700`;
+  both jumped to address 0 (system error 10). Both slots now hold
+  stubs like `$6F4`/`jCacheFlush` does, so each app takes its own
+  error path. Samples: BBEdit Lite 4.6 (MacAddict 041, `iici`) and
+  MACAST Lite 2.1 (MacAddict 047, `ppc`). Regression tests:
+  `test_the_unnamed_bf_vector_is_code`, `test_the_unnamed_c0_vector_is_code`.
+
+- [x] **Some InterfaceLib imports on the PPC side returned zero.**
+  `GetWMgrPort`/`GetCWMgrPort` now return the GrafPtr rather than
+  writing an out-pointer, `LMGetROM85`, `SetWinColor`, `HasDepth` and
+  `GetCurrentProcess` delegate to the 68k glue, and
+  `LMGetSFSaveDisk`/`LMSetSFSaveDisk` read and write the switched
+  low-memory world. Samples from MacAddict 041-044; regression tests
+  in `tests/test_ppc_imports.py`.
+
+- [x] **A plug-in PEF inside a resource fork was loaded as the
+  application.** A whole-fork PEF scan found a codec plug-in
+  (`Dcmp`/`Ncmp`), so MACAST Lite 2.1 entered at the CPPC header
+  `$AAFE0700` and the PPC core faulted fetching it. `_app_pef()` now
+  accepts only a `cfrg`-named data offset, a plausible data-fork
+  container or a `SHEL` resource; a fat app with no fragment of its
+  own runs its 68k `CODE` even on the `ppc` model, which now has a
+  68020 core for its emulator. Regression test:
+  `test_app_pef_ignores_plugin_resources`.
+
 - [x] **Lo3Bytes must always be `$00FFFFFF`.** Lowmem `$31A` held the
   addressing-mode mask (`$FFFFFFFF` on 32-bit models), so code that
   ANDs a resource reference entry's attributes-and-offset long with
