@@ -404,12 +404,22 @@ Robustness improvements identified by comparing macrt with ROMAW
     renders, "Never heard of that handler." modal is dismissible
     (`on mouseUp` script semantics live in SuperCard, not macrt).
   - Sheepshead 1.1.3: quits after splash (`DrawString` → `ExitToShell`);
-    no unimplemented imports remain.
+    no unimplemented imports remain. The PPC 1.1.3 sample is not in
+    the magazine-disks collection; its 68K `Sheepsheaddemo 1.03`
+    (MacWorld 99-02 CD1) was re-run on current HEAD and reaches the
+    card table (`Your Cards & Card Table`, running, no unimplemented
+    traps) on the `iici` model.
   - Word Merge Pro 1.0.1 Demo: quits cleanly after `CustomGetFile`
     unimplemented (Standard File/component semantics would be needed to
-    proceed past it).
+    proceed past it). Re-run on current HEAD from MacAddict 040
+    (Dec 1999): still a clean quit, now with no unimplemented imports
+    recorded.
   - FinderMind Controller: quits cleanly via STRuntime stand-ins
-    (minimal framework fragments; no real window).
+    (minimal framework fragments; no real window). Not present in any
+    magazine series catalog checked (MacAddict, MacWorld, MacUser,
+    MacLife, The Mac, MacFormat, CD-ROM Today `dtc.txt` indexes), nor
+    is JewelCaseIllustrator 1.9.5; those two endpoints stand on the
+    original Garden-mirror validation above.
   - BSNG 2.6 CPPC plugins (Adobe SNC 1.2 PPC, GifDANCER 1.x): the host
     passes `*CPPC_handle` (32-byte `$AAFE0700` header + PEF at +32) as
     the UPP to `CallUniversalProc`; `_load_cppc_fragment` loads and
