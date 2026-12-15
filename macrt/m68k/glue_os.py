@@ -376,6 +376,24 @@ def FlushCodeCache(t):
     t.cpu.flush_code()
 
 
+@raw(0xA0BF)
+def Unnamed_A0BF(t, word):
+    """A private File Manager entry, trap $A0BF, reached through its
+    low-memory vector ($6FC) rather than by A-line trap. The caller
+    (BBEdit Lite 4.6, mounting its own file on a non-HFS volume) holds
+    the File Manager lock at $360, clears a byte at $342, and calls
+    with D1 the FCB-buffer offset of the file, A1 FCBSPtr, A2 its
+    record, D4 the bytes remaining and D5 the offset; it takes its
+    outputs in D3 and D6 and an error word in D0. macrt does not
+    implement the ROM's FCB-buffer read behind this entry, so it
+    reports failure (D0 -1, no bytes) and the caller takes its own
+    error path instead of jumping through a zero vector."""
+    cpu = t.cpu
+    cpu.set_d(3, 0)
+    cpu.set_d(6, 0)
+    cpu.set_d(0, 0xFFFFFFFF)
+
+
 hwParamErr = -502
 # HWPriv's selectors for the caches: swapping the instruction or data
 # cache on or off, flushing either, the external cache's, and flushing a

@@ -92,6 +92,17 @@ def test_the_cache_flush_vector_is_code(harness):
     assert dispatch.implemented(0xA0BD)
 
 
+def test_the_unnamed_bf_vector_is_code(harness):
+    """BBEdit Lite 4.6 calls trap $A0BF through lowmem $6FC; a zero
+    vector there sent it to address 0 (system error 10)."""
+    h = harness()
+    proc, _ = launch_hello(h)
+    mem = proc.system.mem
+    entry = mem.r32(lowmem.jUnnamed_BF)
+    assert mem.read(entry, 4) == b"\xA0\xBF\x4E\x75"      # trap $A0BF; RTS
+    assert dispatch.implemented(0xA0BF)
+
+
 def test_the_finder_is_what_exit_to_shell_would_launch(harness):
     """FinderName (Inside Macintosh II, Segment Loader), as After Dark
     3.0's INIT reads it to know when the Finder is running."""

@@ -698,6 +698,7 @@ class Machine:
         glue_sony.set_up_vars(mem, sony)
         # Programs that load code call this before they run it.
         mem.w32(lowmem.jCacheFlush, self.stub_for(dispatch.trap_key(0xA0BD)))  # FlushCodeCache
+        mem.w32(lowmem.jUnnamed_BF, self.stub_for(dispatch.trap_key(0xA0BF)))  # unnamed trap $A0BF
         mem.w32(lowmem.jDTInstall, self.stub_for(dispatch.trap_key(0xA082)))   # DTInstall
         glue_devices.init(self)
 
