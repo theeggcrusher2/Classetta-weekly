@@ -979,11 +979,39 @@ def _open_deny(t, pb, rsrc):
 # HFSDispatch's selectors, in D0.  PBOpenDF ($A060) and PBHOpenDF ($A260)
 # share one, which is why this isn't left to dispatch: the HFS bit says
 # whether ioDirID means anything.
+def _pbd_t_get_path(t, pb):
+    """PBDTGetPath (HFSDispatch selector $20): return the HFS pathname of
+    the directory given by ioVRefNum/ioDirID, as a Pascal string at
+    ioNamePtr.  macrt builds the path from the directory's parent chain;
+    volumes report their name followed by ":"."""
+    m = t.mem
+    vref = m.r16s(pb + ioVRefNum)
+    dirid = m.r32(pb + ioDirID)
+    name_ptr = m.r32(pb + ioNamePtr)
+    try:
+        node = _files(t).lookup_dir(vref, dirid, None)
+    except FileError as e:
+        return e.code
+    parts = []
+    n = node
+    while n is not None:
+        parts.append(n.name)
+        n = n.parent
+    parts.reverse()
+    path = ":".join(parts) + ":"
+    data = to_mac(path)
+    if name_ptr:
+        m.w8(name_ptr, min(len(data), 255))
+        m.write(name_ptr + 1, data[:255])
+    return noErr
+
+
 HFS_DISPATCH = {
     0x01: _open_wd, 0x02: _close_wd, 0x05: _cat_move, 0x06: _dir_create, 0x07: _get_wd_info,
     0x08: _get_fcb_info, 0x09: _get_cat_info, 0x0A: _set_cat_info, 0x0B: _set_vinfo,
     0x10: _lock_range, 0x11: _lock_range, 0x14: _create_file_id, 0x15: _delete_file_id,
     0x16: _resolve_file_id, 0x17: _exchange, 0x18: _cat_search, 0x1A: None,
+    0x20: _pbd_t_get_path,
     0x30: _get_vol_parms,
     0x38: lambda t, pb: _open_deny(t, pb, False), 0x39: lambda t, pb: _open_deny(t, pb, True),
 }

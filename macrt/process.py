@@ -177,8 +177,8 @@ class Process:
                 # Discover Appearance Manager theme assets ('thme'/'THEM')
                 # in the application's resource fork so apps that gate on
                 # Gestalt('appr') can query the current theme.
+                from ..appearance import discover_theme_assets
                 try:
-                    from macrt.appearance import discover_theme_assets
                     discovered = discover_theme_assets(self.resources)
                     if discovered:
                         names = ", ".join(
@@ -189,8 +189,6 @@ class Process:
                             self.name, names,
                         )
                 except Exception:
-                    log.warning("%s: Appearance theme discovery failed",
-                                self.name, exc_info=True)
                     log.warning("%s: Appearance theme discovery failed",
                                 self.name, exc_info=True)
         self.hidden = False

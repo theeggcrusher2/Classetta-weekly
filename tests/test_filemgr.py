@@ -361,6 +361,53 @@ def test_paths_working_directories_and_the_search_path(qapp):
     assert wd not in fs.wds
 
 
+def test_pbd_t_get_path(qapp):
+    """PBDTGetPath (HFSDispatch selector $20): returns the HFS pathname of
+    a directory given by ioVRefNum/ioDirID, as a Pascal string at
+    ioNamePtr."""
+    s = System()
+    fs = s.files
+    files = FileManager(fs, None, fs.boot.root)
+    a = files.create(0, 0, "A", directory=True)
+    inner = files.create(0, a.cnid, "Inner", directory=True)
+
+    # PB parameter block on the heap
+    pb = 0x1000
+    m = s.mem
+
+    class _T:
+        pass
+
+    t = _T()
+    t.mem = m
+    t.system = s
+    t.process = type("P", (), {"files": files})()
+
+    # Inner dir: path should be "Macintosh HD:A:Inner:"
+    m.w16(pb + g.ioVRefNum, fs.boot.vref)
+    m.w32(pb + g.ioDirID, inner.cnid)
+    name_ptr = 0x2000
+    m.w32(pb + g.ioNamePtr, name_ptr)
+    result = g._pbd_t_get_path(t, pb)
+    assert result == fm.noErr
+    n = m.r8(name_ptr)
+    path = m.read(name_ptr + 1, n).decode("mac_roman")
+    assert path == "Macintosh HD:A:Inner:", path
+
+    # Root dir: path should be "Macintosh HD:"
+    m.w32(pb + g.ioDirID, fm.ROOT)
+    result = g._pbd_t_get_path(t, pb)
+    assert result == fm.noErr
+    n = m.r8(name_ptr)
+    path = m.read(name_ptr + 1, n).decode("mac_roman")
+    assert path == "Macintosh HD:", path
+
+    # Bad dir id: dirNFErr
+    m.w32(pb + g.ioDirID, 0xDEADBEEF)
+    result = g._pbd_t_get_path(t, pb)
+    assert result == fm.dirNFErr
+
+
 def test_a_missing_directory_is_fnferr_whether_or_not_it_could_be_a_volume(qapp):
     """A bare name that's neither in the directory nor a volume's is a
     directory that isn't there."""

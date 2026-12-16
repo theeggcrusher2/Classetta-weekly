@@ -1,5 +1,9 @@
 """Appearance Manager: Gestalt selectors and theme asset support."""
 
+import macrt.appearance as appearance_mod
+
+import pytest
+
 from macrt.appearance import (APP_ATTR, APP_VERSION, APP_EXISTS,
                               APP_VERSION_VALUE, appearance_available,
                               gestalt_attr, gestalt_version, ThemeManager,
@@ -8,7 +12,56 @@ from macrt.appearance import (APP_ATTR, APP_VERSION, APP_EXISTS,
                               K_BRUSH_FINDER_WINDOW_BACKGROUND,
                               add_theme_asset, theme_assets, current_theme,
                               set_theme, copy_theme_identifier,
-                              get_theme_brush)
+                              get_theme_brush, discover_theme_assets)
+
+
+@pytest.fixture(autouse=True)
+def _reset_global_themes():
+    appearance_mod._THEMES.assets.clear()
+    appearance_mod._THEMES.current = None
+
+
+class _MockResources:
+    """Minimal ResourceManager stand-in: peek_ids/peek by type."""
+
+    def __init__(self, by_type):
+        self._by_type = by_type
+
+    def peek_ids(self, rtype):
+        return set(self._by_type.get(rtype, {}).keys())
+
+    def peek(self, rtype, rid, system=True):
+        return self._by_type.get(rtype, {}).get(rid)
+
+
+def test_discover_theme_assets_from_resources():
+    res = _MockResources({
+        b"thme": {
+            128: b"\x00\x00\x00\x01Platinum Theme\x00extra",
+            129: b"\x00\x00\x00\x02Hi-Theme\0",
+        },
+        b"THEM": {
+            1: b"\x00\x00\x00\x03Classic\0",
+        },
+    })
+    found = discover_theme_assets(res)
+    assert len(found) == 3
+    names = sorted((a.rtype, a.rid, a.name) for a in found)
+    assert ("THEM", 1, "Classic") in names
+    assert ("thme", 128, "Platinum Theme") in names
+    assert ("thme", 129, "Hi-Theme") in names
+
+
+def test_discover_theme_assets_empty():
+    res = _MockResources({})
+    assert discover_theme_assets(res) == []
+
+
+def test_discover_theme_assets_unknown_type_ignored():
+    res = _MockResources({
+        b"WDEF": {0: b"\x00\x00\x00\x01not a theme\0"},
+    })
+    assert discover_theme_assets(res) == []
 
 
 def test_appearance_is_present_on_ppc_only():

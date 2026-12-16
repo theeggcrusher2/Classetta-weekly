@@ -222,6 +222,52 @@ def get_theme_brush(brush: int) -> int:
     return _THEMES.get_theme_brush(brush)
 
 
+def discover_theme_assets(resources) -> list[ThemeAsset]:
+    """Scan a ResourceManager's chain for 'thme'/'THEM' appearance theme
+    resources and register them with the theme manager.
+
+    Called once per process after its resource fork is open, so apps that
+    ship theme resources (e.g. a custom Platinum variant) make them
+    available to GetTheme/CopyThemeIdentifier/GetThemeBrush.  Returns the
+    assets that were found and registered."""
+    found: list[ThemeAsset] = []
+    for rtype_bytes in (b"thme", b"THEM"):
+        try:
+            ids = resources.peek_ids(rtype_bytes)
+        except Exception:
+            continue
+        for rid in sorted(ids):
+            try:
+                data = resources.peek(rtype_bytes, rid, system=False)
+            except Exception:
+                continue
+            if not data:
+                continue
+            rtype = _ostype(int.from_bytes(rtype_bytes, "big"))
+            add_theme_asset(rtype, rid, data)
+            name, version = _parse_asset(data)
+            found.append(ThemeAsset(rtype, rid, name, version, data))
+    return found
+
+
+def _parse_asset(data: bytes) -> tuple[str, int]:
+    """Best-effort name and version from raw theme bytes."""
+    name, version = "", 0
+    if len(data) >= 4:
+        try:
+            version = int.from_bytes(data[:4], "big")
+        except Exception:
+            version = 0
+    strings = _printable_strings(data)
+    for s in strings:
+        if any(c.islower() for c in s) and any(c.isupper() for c in s):
+            name = s
+            break
+    if not name and strings:
+        name = strings[0]
+    return name, version
+
+
 def appearance_available(model_key: str) -> bool:
     """Whether the Appearance Manager is present on a model."""
     return model_key == "ppc"
@@ -249,6 +295,6 @@ __all__ = [
     "K_BRUSH_ALERT_BACKGROUND_INACTIVE", "K_BRUSH_DOCUMENT_WINDOW_BACKGROUND",
     "K_BRUSH_FINDER_WINDOW_BACKGROUND", "ThemeAsset", "ThemeManager",
     "add_theme_asset", "theme_assets", "current_theme", "set_theme",
-    "copy_theme_identifier", "get_theme_brush", "appearance_available",
-    "gestalt_attr", "gestalt_version",
+    "copy_theme_identifier", "get_theme_brush", "discover_theme_assets",
+    "appearance_available", "gestalt_attr", "gestalt_version",
 ]

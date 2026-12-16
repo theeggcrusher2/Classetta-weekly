@@ -380,17 +380,19 @@ Robustness improvements identified by comparing macrt with ROMAW
   `glue_os.gestalt_table()` wires the selectors; all 30 `AppearanceLib`
   imports SmartScore 1.2 Demo needs are bound (Control Manager
   routines to 68k glue, theme/focus/accent routines answering sensibly,
-  client registration as a no-op success). Still to do: `SetAppearance`
-  and the appearance Apple events, and **the Appearance theme asset
-  format** — theme resources (`thme`, `THEM`) and the system's
-  appearance/theme files, so both the Appearance look (Platinum) and
-  the default classic System 7 look are supported, not just the
-  Gestalt answer. Samples: `Gestalt 'appr'` is asked by BBEdit 4.0
-  and Lite 4.6 (MacAddict 004/041), BBEdit 6.x (MacAddict 053/075),
-  GraphicConverter 4.x PPC, QuickTime 4.x, Outlook Express 5,
-  Mailsmith 1.5.1, and many more; BBEdit 4.0 (`1996.FQ3 Apple
-  Technical Coordinator Toolkit`) fails with system error 12
-  (`_Unimplemented`) on some runs and runs on others — a
+  client registration as a no-op success); a `ThemeManager` registry
+  reads `thme`/`THEM`/`pltn` theme assets (best-effort name/version
+  parse) and `SetTheme`/`GetTheme`/`CopyThemeIdentifier`/`GetThemeBrush`
+  /`SetAppearance` are bound as PPC imports; `discover_theme_assets()`
+  auto-registers 'thme'/'THEM' resources from each app's resource fork
+  at launch (`macrt/process.py`). Still to do: full theme rendering
+  (apply theme brushes/colors to control/window drawing) and appearance
+  Apple events (`kAEAppearanceChanged`). Samples: `Gestalt 'appr'` is
+  asked by BBEdit 4.0 and Lite 4.6 (MacAddict 004/041), BBEdit 6.x
+  (MacAddict 053/075), GraphicConverter 4.x PPC, QuickTime 4.x,
+  Outlook Express 5, Mailsmith 1.5.1, and many more; BBEdit 4.0
+  (`1996.FQ3 Apple Technical Coordinator Toolkit`) fails with system
+  error 12 (`_Unimplemented`) on some runs and runs on others — a
   timing-dependent path worth pinning down.
 - [x] **Networking translation layer: MacTCP, Open Transport, LocalTalk
   and DDP over host serial and Ethernet.** Done: `macrt/opentransport.py`
