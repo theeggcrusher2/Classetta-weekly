@@ -857,6 +857,7 @@ class Runner:
         self._ppc_fault_pc: int | None = None       # last PPC fault address, to avoid retry loops
         self._ppc_fetch_fault_pc: int | None = None # last PPC fetch-fault address, to avoid retry loops
         self.temp_handles: set[int] = set()         # TempNewHandle's
+        self._ot: OTDriver | None = None            # Open Transport driver, lazily built
         self.trace = False
         self.menu_rect = 0          # mbRect's answer while MenuSelect pulls a menu down
         self.retrace_tick = 0       # when its VBL tasks were last counted down
@@ -903,6 +904,28 @@ class Runner:
         """The 68000 instruction cycles this process has run, counted per
         block: the instruction-budget counter.  Zero until the core runs."""
         return self.cpu.cycles
+
+    @property
+    def ot(self) -> OTDriver:
+        """The Open Transport driver for this process, built lazily."""
+        if self._ot is None:
+            from ..opentransport import OTDriver
+            self._ot = OTDriver(self)
+        return self._ot
+
+    def _call_notifier(self, upp: int, event_code: int, result: int,
+                       context: int) -> None:
+        """Invoke a guest notifier UPP: notifier(eventCode, result, context)."""
+        from ..ppc.imports import (parse_routine_descriptor_entry,
+                                   call_ppc_routine)
+        entry, toc = parse_routine_descriptor_entry(self, upp)
+        if not entry:
+            return
+        try:
+            call_ppc_routine(self, self.cpu, entry, toc,
+                             [event_code, result, context, 0])
+        except Exception:
+            pass
 
     @property
     def frame_phase(self) -> dict:

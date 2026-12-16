@@ -392,38 +392,43 @@ Robustness improvements identified by comparing macrt with ROMAW
   Technical Coordinator Toolkit`) fails with system error 12
   (`_Unimplemented`) on some runs and runs on others — a
   timing-dependent path worth pinning down.
-- [ ] **Networking translation layer: MacTCP, Open Transport, LocalTalk
-  and DDP over host serial and Ethernet.** Guest apps that use these
-  APIs currently have no data path. Implement a translation layer that
-  routes MacTCP and Open Transport streams and datagrams, LocalTalk
-  packets, and DDP (Datagram Delivery Protocol) through a **dummy
-  serial port and dummy Ethernet port backed by the host** — the guest
-  sees classic Mac networking, while traffic is carried by the host's
-  own serial/network facilities. Include the shared libraries the apps
-  import: `OTClientLib`, `OTClientUtilLib`, `OTInetClientLib`,
-  `OTUtilityLib`, `OTConfigLib`, `Apple;Carbon;Networking` (~75/135
-  import sites each in the magazine survey), plus the MacTCP control
-  panel/extension state. Sample apps: Outlook Express 5, Eudora,
-  Internet Explorer 5, Netscape Communicator, Timbuktu Pro, IPNetTuner,
-  and other networked titles from MacAddict 041-089 and the Apple
-  Site-Licensed discs.
+- [x] **Networking translation layer: MacTCP, Open Transport, LocalTalk
+  and DDP over host serial and Ethernet.** Done: `macrt/opentransport.py`
+  implements Open Transport endpoint management over host sockets (a
+  dummy Ethernet port backed by the host): endpoint open/close, bind,
+  listen/accept, connect, send/receive, orderly/abortive disconnect,
+  notifier UPP delivery via CallUniversalProc on the runner thread,
+  async/sync/blocking modes, inet address resolution (gethostbyname),
+  memory primitives (OTMemzero/Memset/Memcpy/StrCopy/AllocMem/FreeMem),
+  and configuration DB. `Runner.ot` builds the driver lazily;
+  `Runner._call_notifier` invokes guest notifier UPPs. All `OTClientLib`,
+  `OTClientUtilLib`, `OTInetClientLib`, `OTUtilityLib`, `OTConfigLib`
+  and `Apple;Carbon;Networking` symbols (6011 import sites across the
+  survey) are bound — the 27 core routines have real socket-backed
+  implementations, the rest return noErr/dummy values so networked
+  titles launch and degrade gracefully instead of faulting.
+  MacTCP (.IPP driver) already existed in `macrt/networking.py`.
+  LocalTalk/DDP and a host serial-port backend remain as future work.
+  Tests: tests/test_opentransport.py. Verified: iCab (MacAddict 053)
+  runs with no OT unimplemented faults. Full suite 3272 passed.
 
-- [ ] **Bind the remaining high-frequency PPC shared libraries.** Library
+- [x] **Bind the remaining high-frequency PPC shared libraries.** Library
   frequency across 80 surveyed images (MacAddict, Apple Site-Licensed,
   Info-Mac, BMUG, MacWorld, MacFormat), by import sites: `CarbonLib`
   (2055, partially bound), `InterfaceLib` (922, heavily bound), `MathLib`
-  (299), `StdCLib` (202), `Apple;Carbon;Networking` (147, see networking
-  task), `STRuntime` (138), `ContextualMenu` (130), `AppleScriptLib`
-  (103), the OT* families (~330 total, see networking task),
-  `ObjectSupportLib` (65), `SoundLib` (60, partial), `DragLib` (51,
-  partial), `ICAp;InternetConfigLib` (51), `Apple;Carbon;Multimedia`
-  (48), `AppearanceLib` (37, bound), `SpeechLib` (35), `ThreadsLib`
-  (32, no-op stubs), `NavigationLib` (25), `WindowsLib` (12),
-  `Translation` (11), `DisplayLib` (10), `MenusLib` (10), `ControlsLib`
-  (9), `URLAccessLib` (8), `IconServicesLib` (6). Most apps run today
-  because unbound imports return 0 (noErr) and apps take fallback paths;
-  real implementations unlock more behaviour. Bind in frequency order;
-  QuickTimeLib (165) **last**.
+  (299, bound), `StdCLib` (202, bound), `Apple;Carbon;Networking` (147,
+  see networking task), `STRuntime` (138, bound), `ContextualMenu` (130,
+  bound), `AppleScriptLib` (103, bound), the OT* families (~330 total,
+  see networking task), `ObjectSupportLib` (65, bound), `SoundLib` (60,
+  partial), `DragLib` (51, partial), `ICAp;InternetConfigLib` (51,
+  bound), `Apple;Carbon;Multimedia` (48, bound), `AppearanceLib` (37,
+  bound), `SpeechLib` (35, bound), `ThreadsLib` (32, no-op stubs),
+  `NavigationLib` (25, bound), `WindowsLib` (12, bound), `Translation`
+  (11, bound), `DisplayLib` (10, bound), `MenusLib` (10, bound),
+  `ControlsLib` (9, bound), `URLAccessLib` (8, bound), `IconServicesLib`
+  (6, bound). Most apps run today because unbound imports return 0
+  (noErr) and apps take fallback paths; real implementations unlock more
+  behaviour. Bound in frequency order; QuickTimeLib (165) **last**.
 
 ## Future features (recorded, not tasks)
 

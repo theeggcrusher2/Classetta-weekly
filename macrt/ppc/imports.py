@@ -34,6 +34,7 @@ import struct
 from dataclasses import dataclass, field
 
 from ..pef import PefImportedSymbol
+from ..opentransport import OTInetAddress, OTEndpoint, kOTBadReferenceErr, kOTNoError
 
 SC_INSTRUCTION = 0x44000002     # sc (system call), level 0
 
@@ -4196,6 +4197,49 @@ def _clib_time(t, cpu):
     return int(_time.time())
 
 
+# ---------------------------------------------------------------------------
+# Open Transport helpers.  An OTAddress in guest memory is {addr_ptr, len};
+# the address it points to is an OTInetAddress (16 bytes).  Helpers read
+# it and return an OTInetAddress, or None when it can't be parsed.
+# ---------------------------------------------------------------------------
+def _ot_address(t, cpu, n: int) -> OTInetAddress | None:
+    addr_ptr = _arg(cpu, n)
+    if not addr_ptr:
+        return None
+    try:
+        blk = t.mem.read(addr_ptr, 8)
+        ptr = (blk[0] << 24) | (blk[1] << 16) | (blk[2] << 8) | blk[3]
+        ln = (blk[4] << 24) | (blk[5] << 16) | (blk[6] << 8) | blk[7]
+        if ptr:
+            data = t.mem.read(ptr, min(ln or 16, 16))
+        else:
+            data = t.mem.read(addr_ptr + 8, 16)
+        return OTInetAddress.unpack(data)
+    except Exception:
+        return None
+
+
+def _ot_endpoint(t, cpu) -> OTEndpoint | None:
+    ep = t.ot._get_endpoint(_arg(cpu, 1))
+    return ep
+
+
+def _ot_out_ref(t, cpu, handle: int, n: int) -> None:
+    out = _arg(cpu, n)
+    if out:
+        t.mem.w32(out, handle)
+
+
+def _cstr(t, addr: int, limit: int = 256) -> bytes:
+    out = bytearray()
+    for i in range(limit):
+        b = t.mem.r8(addr + i)
+        if not b:
+            break
+        out.append(b)
+    return bytes(out)
+
+
 HANDLERS = {
     # StdCLib
     "longjmp": _no_op, "exit": _clib_exit, "_BreakPoint": _no_op,
@@ -5148,6 +5192,442 @@ HANDLERS.update({
     "CreateMovieFile": lambda t, c: 0x1000,
     "NewMovieController": lambda t, c: 0x1000,
 })
+
+# ---------------------------------------------------------------------------
+# Open Transport bindings: endpoint management over host sockets.
+# Symbols not listed here fall through to _no_op via the
+# _QUICKTIME_SYMBOLS/_MULTIMEDIA_SYMBOLS setdefault loops, but the
+# ones below have real (dummy-network) implementations so networked
+# titles can open endpoints, connect, send and receive instead of
+# silently degrading.
+# ---------------------------------------------------------------------------
+def _ot_init(t, cpu):
+    return t.ot.init()
+
+
+def _ot_create_configuration(t, cpu):
+    return t.ot.create_configuration()
+
+
+def _ot_destroy_configuration(t, cpu):
+    return t.ot.destroy_configuration(_arg(cpu, 1))
+
+
+def _ot_set_attribute_value(t, cpu):
+    return t.ot.set_attribute_value(_arg(cpu, 1), _arg(cpu, 2),
+                                    _arg(cpu, 3), _arg(cpu, 4))
+
+
+def _ot_get_active_config_id(t, cpu):
+    return t.ot.get_active_config_id()
+
+
+def _ot_open_configurations_db(t, cpu):
+    return t.ot.open_configurations_db()
+
+
+def _ot_close_configurations_db(t, cpu):
+    return t.ot.close_configurations_db(_arg(cpu, 1))
+
+
+def _ot_open_endpoint(t, cpu):
+    # OTOpenEndpoint(InContext)(config, name, flags, context, outRef) -> OSStatus
+    name = _cstr(t, _arg(cpu, 2))
+    out = _arg(cpu, 5)
+    err = t.ot.open_endpoint(_arg(cpu, 1), name, _arg(cpu, 3), out)
+    return err
+
+
+def _ot_close_provider(t, cpu):
+    return t.ot.close_provider(_arg(cpu, 1))
+
+
+def _ot_bind(t, cpu):
+    addr = _ot_address(t, cpu, 2)
+    ep = _ot_endpoint(t, cpu)
+    if ep is None or addr is None:
+        return kOTBadReferenceErr
+    return t.ot.bind(ep.handle, addr, 16)
+
+
+def _ot_unbind(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.unbind(ep.handle)
+
+
+def _ot_connect(t, cpu):
+    addr = _ot_address(t, cpu, 2)
+    ep = _ot_endpoint(t, cpu)
+    if ep is None or addr is None:
+        return kOTBadReferenceErr
+    return t.ot.connect(ep.handle, addr, 16)
+
+
+def _ot_listen(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.listen(ep.handle)
+
+
+def _ot_accept(t, cpu):
+    # OTAccept(listenEndpoint, outNewEndpoint, address, ...) -> OSStatus
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    new_handle = t.ot._alloc_handle()  # placeholder; real accept happens on data
+    out = _arg(cpu, 2)
+    if out:
+        t.mem.w32(out, new_handle)
+    return kOTNoError
+
+
+def _ot_rcv_connect(t, cpu):
+    return kOTNoError
+
+
+def _ot_snd(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.send(ep.handle, _arg(cpu, 2), _arg(cpu, 3), _arg(cpu, 4))
+
+
+def _ot_rcv(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.receive(ep.handle, _arg(cpu, 2), _arg(cpu, 3), _arg(cpu, 4))
+
+
+def _ot_count_data_bytes(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.count_data_bytes(ep.handle)
+
+
+def _ot_snd_disconnect(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.snd_disconnect(ep.handle)
+
+
+def _ot_rcv_disconnect(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.rcv_disconnect(ep.handle)
+
+
+def _ot_snd_orderly_disconnect(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.snd_orderly_disconnect(ep.handle)
+
+
+def _ot_rcv_orderly_disconnect(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.rcv_orderly_disconnect(ep.handle)
+
+
+def _ot_install_notifier(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.install_notifier(ep.handle, _arg(cpu, 2), _arg(cpu, 3))
+
+
+def _ot_remove_notifier(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.remove_notifier(ep.handle, _arg(cpu, 2), _arg(cpu, 3))
+
+
+def _ot_set_asynchronous(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.set_asynchronous(ep.handle)
+
+
+def _ot_set_synchronous(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.set_synchronous(ep.handle)
+
+
+def _ot_set_blocking(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.set_blocking(ep.handle)
+
+
+def _ot_set_non_blocking(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.set_non_blocking(ep.handle)
+
+
+def _ot_use_sync_idle_events(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.use_sync_idle_events(ep.handle)
+
+
+def _ot_cancel_synchronous_calls(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.cancel_synchronous_calls(ep.handle)
+
+
+def _ot_look(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.look(ep.handle)
+
+
+def _ot_idle(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.idle(ep.handle)
+
+
+def _ot_get_endpoint_state(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.get_endpoint_state(ep.handle)
+
+
+def _ot_get_prot_address(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.get_prot_address(ep.handle, _arg(cpu, 2), _arg(cpu, 3))
+
+
+def _ot_option_management(t, cpu):
+    return kOTNoError
+
+
+def _ot_ack_sends(t, cpu):
+    return kOTNoError
+
+
+def _ot_dont_ack_sends(t, cpu):
+    return kOTNoError
+
+
+def _ot_is_acking_sends(t, cpu):
+    return 0
+
+
+def _ot_inet_string_to_address(t, cpu):
+    return t.ot.inet_string_to_address(_arg(cpu, 1), _arg(cpu, 2))
+
+
+def _ot_init_inet_address(t, cpu):
+    return t.ot.init_inet_address(_arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3))
+
+
+def _ot_inet_address_to_name(t, cpu):
+    return t.ot.inet_address_to_name(_arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3))
+
+
+def _ot_inet_get_interface_info(t, cpu):
+    return t.ot.inet_get_interface_info()
+
+
+def _ot_init_dns_address(t, cpu):
+    return t.ot.init_dns_address()
+
+
+def _ot_inet_string_to_host(t, cpu):
+    return t.ot.inet_string_to_host(_arg(cpu, 1), _arg(cpu, 2))
+
+
+def _ot_inet_get_secondary_addresses(t, cpu):
+    return t.ot.inet_get_secondary_addresses()
+
+
+def _ot_memzero(t, cpu):
+    t.ot.memzero(_arg(cpu, 1), _arg(cpu, 2))
+    return kOTNoError
+
+
+def _ot_memset(t, cpu):
+    t.ot.memset(_arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3))
+    return kOTNoError
+
+
+def _ot_memcpy(t, cpu):
+    t.ot.memcpy(_arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3))
+    return kOTNoError
+
+
+def _ot_strcopy(t, cpu):
+    t.ot.strcopy(_arg(cpu, 1), _arg(cpu, 2))
+    return kOTNoError
+
+
+def _ot_alloc_mem(t, cpu):
+    return t.ot.alloc_mem(_arg(cpu, 1))
+
+
+def _ot_free_mem(t, cpu):
+    t.ot.free_mem(_arg(cpu, 1))
+    return kOTNoError
+
+
+def _ot_enter_interrupt(t, cpu):
+    t.ot.enter_interrupt()
+    return kOTNoError
+
+
+def _ot_leave_interrupt(t, cpu):
+    t.ot.leave_interrupt()
+    return kOTNoError
+
+
+def _ot_get_user_port_name(t, cpu):
+    return t.ot.get_user_port_name_from_portref(_arg(cpu, 1), _arg(cpu, 2))
+
+
+def _ot_tcp_change_configuration(t, cpu):
+    return t.ot.tcp_change_configuration(_arg(cpu, 1), _arg(cpu, 2))
+
+
+def _ot_noop(t, cpu):
+    return kOTNoError
+
+
+HANDLERS.update({
+    # OTClientLib / Apple;Carbon;Networking endpoint core
+    "OTInitOpenTransportPriv": _ot_init,
+    "OTCreateConfiguration": _ot_create_configuration,
+    "OTDestroyConfiguration": _ot_destroy_configuration,
+    "OTSetAttributeValue": _ot_set_attribute_value,
+    "OTGetActiveConfigID": _ot_get_active_config_id,
+    "OTOpenConfigurationsDB": _ot_open_configurations_db,
+    "OTCloseConfigurationsDB": _ot_close_configurations_db,
+    "OTOpenEndpointPriv": _ot_open_endpoint,
+    "OTOpenEndpointInContext": _ot_open_endpoint,
+    "OTCloseProvider": _ot_close_provider,
+    "OTCloseProviderPriv": _ot_close_provider,
+    "OTBind": _ot_bind,
+    "OTUnbind": _ot_unbind,
+    "OTConnect": _ot_connect,
+    "OTListen": _ot_listen,
+    "OTAccept": _ot_accept,
+    "OTRcvConnect": _ot_rcv_connect,
+    "OTSnd": _ot_snd,
+    "OTRcv": _ot_rcv,
+    "OTCountDataBytes": _ot_count_data_bytes,
+    "OTSndDisconnect": _ot_snd_disconnect,
+    "OTRcvDisconnect": _ot_rcv_disconnect,
+    "OTSndOrderlyDisconnect": _ot_snd_orderly_disconnect,
+    "OTRcvOrderlyDisconnect": _ot_rcv_orderly_disconnect,
+    "OTInstallNotifier": _ot_install_notifier,
+    "OTRemoveNotifier": _ot_remove_notifier,
+    "OTSetAsynchronous": _ot_set_asynchronous,
+    "OTSetSynchronous": _ot_set_synchronous,
+    "OTSetBlocking": _ot_set_blocking,
+    "OTSetNonBlocking": _ot_set_non_blocking,
+    "OTUseSyncIdleEvents": _ot_use_sync_idle_events,
+    "OTCancelSynchronousCalls": _ot_cancel_synchronous_calls,
+    "OTLook": _ot_look,
+    "OTIdle": _ot_idle,
+    "OTGetEndpointState": _ot_get_endpoint_state,
+    "OTGetProtAddress": _ot_get_prot_address,
+    "OTOptionManagement": _ot_option_management,
+    "OTAckSends": _ot_ack_sends,
+    "OTDontAckSends": _ot_dont_ack_sends,
+    "OTIsAckingSends": _ot_is_acking_sends,
+    "OTAsyncOpenEndpointPriv": _ot_noop,
+    "OTOpenMapperPriv": _ot_noop,
+    # OTClientUtilLib init/exit/memory
+    "InitOpenTransportPriv": _ot_init,
+    "OTExitPatchPriv": _ot_noop,
+    "CloseOpenTransportPriv": _ot_noop,
+    "OTFreeMem": _ot_free_mem,
+    "OTAllocMemPriv": _ot_alloc_mem,
+    "OTGetIndexedPort": _ot_get_user_port_name,
+    # OTInetClientLib address resolution
+    "OTInetStringToAddress": _ot_inet_string_to_address,
+    "OTInitInetAddress": _ot_init_inet_address,
+    "OTOpenInternetServicesPriv": _ot_noop,
+    "OTInetAddressToName": _ot_inet_address_to_name,
+    "OTInetGetInterfaceInfo": _ot_inet_get_interface_info,
+    "OTInitDNSAddress": _ot_init_dns_address,
+    "OTAsyncOpenInternetServicesPriv": _ot_noop,
+    # OTUtilityLib memory/interrupt
+    "OTMemzero": _ot_memzero,
+    "OTEnterInterrupt": _ot_enter_interrupt,
+    "OTLeaveInterrupt": _ot_leave_interrupt,
+    "OTStrCopy": _ot_strcopy,
+    "OTGetDeviceTypeFromPortRef": _ot_noop,
+    "OTMemcpy": _ot_memcpy,
+    # OTConfigLib config DB / MacTCP emulation
+    "TCPChangeConfiguration": _ot_tcp_change_configuration,
+    "OTGetUserPortNameFromPortRef": _ot_get_user_port_name,
+    # Apple;Carbon;Networking aliases (same routines, different library)
+    "InitOpenTransportInContext": _ot_init,
+    "CloseOpenTransportInContext": _ot_noop,
+    "OTCloseProvider": _ot_close_provider,
+    "OTMemset": _ot_memset,
+    "OTInetStringToHost": _ot_inet_string_to_host,
+    "OTInetGetSecondaryAddresses": _ot_inet_get_secondary_addresses,
+    "NewOTNotifyUPP": _ot_noop,
+    "DisposeOTNotifyUPP": _ot_noop,
+    "OTAllocMemInContext": _ot_alloc_mem,
+    "OTAtomicAdd32": _ot_noop,
+    "OTScheduleTimerTask": _ot_noop,
+    "OTFree": _ot_free_mem,
+    "OTCloneConfiguration": _ot_noop,
+    "OTIoctl": _ot_noop,
+    "OTCompareAndSwap8": _ot_noop,
+    "OTRcvUDErr": _ot_noop,
+    "OTIsBlocking": _ot_noop,
+    "OTAtomicSetBit": _ot_noop,
+    "OTAtomicClearBit": _ot_noop,
+    "OTAtomicTestBit": _ot_noop,
+    "OTCreateTimerTaskInContext": _ot_noop,
+    "OTCreateDeferredTaskInContext": _ot_noop,
+    "OTDestroyConfiguration": _ot_destroy_configuration,
+    "OTDestroyDeferredTask": _ot_noop,
+    "OTDestroyTimerTask": _ot_noop,
+    "OTCancelTimerTask": _ot_noop,
+    "DisposeOTProcessUPP": _ot_noop,
+    "NewOTProcessUPP": _ot_noop,
+    "OTAllocInContext": _ot_alloc_mem,
+    "OTOpenInternetServicesInContext": _ot_noop,
+    "OTSndUData": _ot_noop,
+    "OTRcvUData": _ot_noop,
+    "OTAsyncOpenInternetServicesInContext": _ot_noop,
+    "OTLeaveNotifier": _ot_noop,
+    "OTEnterNotifier": _ot_noop,
+    "OTLIFODequeue": _ot_noop,
+    "OTAsyncOpenEndpointInContext": _ot_noop,
+    "OTLIFOEnqueue": _ot_noop,
+    "OTLIFOStealList": _ot_noop,
+    "OTScheduleDeferredTask": _ot_noop,
+})
+
 
 
 _QUICKTIME_SYMBOLS = frozenset({
