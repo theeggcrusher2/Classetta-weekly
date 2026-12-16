@@ -431,6 +431,35 @@ Robustness improvements identified by comparing macrt with ROMAW
   AFP/MacTCP networking and GPU rasterizers: native-code rewrites, not
   portable to macrt's Python/Unicorn 68K runtime. Recorded for
   completeness; deliberately not part of the task list above.
+- **Qt6-backed QuickTime playback backend — implementable, not bundled.**
+  `QuickTimeLib` and `Apple;Carbon;Multimedia` are currently no-op
+  bindings (see the shared-library task above). A real backend mapping
+  QuickTime movie playback to Qt6 `QtMultimedia` is feasible but would
+  add an optional dependency; recorded here, deliberately not bundled.
+  Mappings that work: `OpenMovieFile`/`NewMovieFromFile` → `QMediaPlayer`
+  + `setSource`; `StartMovie`/`MoviesTask` → `play()`;
+  `StopMovie`/`SetMovieRate` → `pause()`/`stop()`/`setPlaybackRate()`;
+  `GetMovieDuration`/`GetMovieTimeScale` → `QMediaPlayer::duration()`
+  (ms) + scale conversion; `GetMovieTime`/`SetMovieTimeValue` →
+  `position()`/`setPosition()`; `GetMovieVolume`/`SetMovieVolume` →
+  `QAudioOutput::volume()`; `GetMoviePict` →
+  `QVideoSink::videoFrame().toImage()` → `QPixmap`;
+  `GetMediaHandlerDescription` → `QMediaFormat`. No Qt6 counterpart
+  exists for movie editing (`AddMediaSample`, `InsertMediaIntoTrack`,
+  `BeginMediaEdits`/`EndMediaEdits`, `CreateMovieFile`,
+  `AddMovieResource`, `UpdateMovieResource`), movie controllers
+  (`NewMovieController`, `MCDoAction`, `MCSetMovie` — needs a custom
+  QWidget overlay), image-sequence compression (`CompressImage`/
+  `DecompressImage`, `CDSequence*`, `DecompressSequenceFrameWhen`,
+  `GetMaxCompressionSize`), QTVR, or the music sequencer (`SC*`,
+  `NAPlayNote`; Qt has no MIDI module). `snd` resources need parsing
+  before `QAudioSink` can play raw PCM. Requirements for a backend:
+  (1) handle registry mapping movie/controller/media refs to Qt
+  objects; (2) a `QIODevice` bridge over guest HFS file bytes so Qt
+  can read emulated-disk movies; (3) offscreen `QVideoSink` feeding
+  the guest QuickDraw port; (4) QuickTime time-scale ↔ Qt
+  milliseconds conversion; (5) optional `PyQt6`/`PySide6`
+  `QtMultimedia` dependency — neither is installed here today.
 
 ## Open
 
