@@ -3104,7 +3104,7 @@ def _get_tool_trap_address(t, cpu):
 
 def _pt_in_rect(t, cpu):
     from ..m68k.glue_quickdraw import PtInRect
-    return 1 if PtInRect(t, _point_value(cpu, 1), _rect(t, cpu, 2)) else 0
+    return 1 if PtInRect(t, _point_value(cpu, 1), _arg(cpu, 2)) else 0
 
 
 def _pb_get_fcb_info_sync(t, cpu):

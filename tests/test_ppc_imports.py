@@ -780,7 +780,7 @@ def test_four_more_imports_delegate(monkeypatch):
     assert _pt_in_rect(t, _Cpu({3: 0x00030003, 4: 0x1000})) == 1
     assert _pb_get_fcb_info_sync(t, _Cpu({3: 0x3000})) == 0
     assert seen == ["obscure", ("dialog", 0x2000),
-                    ("pt", Point(3, 3), Rect(0, 0, 10, 10)), ("fcb", 0x3000)]
+                    ("pt", Point(3, 3), 0x1000), ("fcb", 0x3000)]
 
 
 def test_diload_and_get_time_are_bound():
