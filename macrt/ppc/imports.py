@@ -3943,7 +3943,281 @@ def _math_str2dec(t, cpu):
     return 0
 
 
+# ---------------------------------------------------------------------------
+# StdCLib: the classic Mac stdio/string/heap library.  Arguments are in
+# r3, r4, ... and results in r3; guest memory is addressed through t.mem.
+# ---------------------------------------------------------------------------
+def _c_str(t, addr, limit=4096):
+    return _cstring(t, addr, limit)
+
+
+def _c_strlen(t, addr, limit=4096):
+    n = 0
+    while n < limit and t.mem.r8(addr + n):
+        n += 1
+    return n
+
+
+def _clib_strlen(t, cpu):
+    return _c_strlen(t, _arg(cpu, 1))
+
+
+def _clib_memset(t, cpu):
+    dst, c, n = _arg(cpu, 1), _arg(cpu, 2) & 0xFF, _arg(cpu, 3)
+    data = bytes([c]) * min(n, 1 << 20)
+    t.mem.write(dst, data)
+    return dst
+
+
+def _clib_memcpy(t, cpu):
+    dst, src, n = _arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3)
+    t.mem.write(dst, t.mem.read(src, min(n, 1 << 20)))
+    return dst
+
+
+def _clib_memmove(t, cpu):
+    return _clib_memcpy(t, cpu)
+
+
+def _clib_memcmp(t, cpu):
+    a, b, n = _arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3)
+    ba = t.mem.read(a, min(n, 1 << 20))
+    bb = t.mem.read(b, min(n, 1 << 20))
+    for x, y in zip(ba, bb):
+        if x != y:
+            return (x - y) & 0xFFFFFFFF
+    return 0
+
+
+def _clib_strcpy(t, cpu):
+    dst, src = _arg(cpu, 1), _arg(cpu, 2)
+    data = _c_str(t, src) + b"\0"
+    t.mem.write(dst, data)
+    return dst
+
+
+def _clib_strncpy(t, cpu):
+    dst, src, n = _arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3)
+    data = _c_str(t, src, n)
+    data = (data + b"\0" * n)[:n]
+    t.mem.write(dst, data)
+    return dst
+
+
+def _clib_strcat(t, cpu):
+    dst, src = _arg(cpu, 1), _arg(cpu, 2)
+    at = _c_strlen(t, dst)
+    t.mem.write(dst + at, _c_str(t, src) + b"\0")
+    return dst
+
+
+def _clib_strcmp(t, cpu):
+    a = _c_str(t, _arg(cpu, 1))
+    b = _c_str(t, _arg(cpu, 2))
+    return (a > b) - (a < b) & 0xFFFFFFFF
+
+
+def _clib_strncmp(t, cpu):
+    n = _arg(cpu, 3)
+    a = _c_str(t, _arg(cpu, 1), n)
+    b = _c_str(t, _arg(cpu, 2), n)
+    return ((a > b) - (a < b)) & 0xFFFFFFFF
+
+
+def _clib_strstr(t, cpu):
+    hay = _c_str(t, _arg(cpu, 1))
+    needle = _c_str(t, _arg(cpu, 2))
+    i = hay.find(needle)
+    return _arg(cpu, 1) + i if i >= 0 else 0
+
+
+def _clib_malloc(t, cpu):
+    return _heap(t).new_ptr(_arg(cpu, 1) & 0xFFFFFFFF, clear=True)
+
+
+def _clib_free(t, cpu):
+    try:
+        _heap(t).dispose_ptr(_arg(cpu, 1))
+    except Exception:
+        pass
+    return 0
+
+
+_clib_seed = 1
+
+
+def _clib_srand(t, cpu):
+    global _clib_seed
+    _clib_seed = _arg(cpu, 1) or 1
+    return 0
+
+
+def _clib_rand(t, cpu):
+    global _clib_seed
+    # Park-Miller minimal standard generator
+    _clib_seed = (_clib_seed * 16807) % 0x7FFFFFFF
+    return _clib_seed & 0x7FFFFFFF
+
+
+def _clib_abs(t, cpu):
+    v = _s32(_arg(cpu, 1))
+    return abs(v) & 0xFFFFFFFF
+
+
+def _clib_labs(t, cpu):
+    return _clib_abs(t, cpu)
+
+
+def _clib_atoi(t, cpu):
+    import re
+    s = _c_str(t, _arg(cpu, 1)).decode("latin-1", "replace").lstrip()
+    m = re.match(r"[+-]?\d+", s)
+    return int(m.group()) & 0xFFFFFFFF if m else 0
+
+
+def _clib_strtol(t, cpu):
+    import re
+    s_addr, endptr, base = _arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3)
+    s = _c_str(t, s_addr).decode("latin-1", "replace").lstrip()
+    base = base or 10
+    m = re.match(r"[+-]?[0-9a-zA-Z]+", s)
+    if m:
+        try:
+            value = int(m.group(), base)
+            if endptr:
+                t.mem.w32(endptr, s_addr + len(s) - len(s.lstrip()) + m.end())
+            return value & 0xFFFFFFFF
+        except ValueError:
+            pass
+    if endptr:
+        t.mem.w32(endptr, s_addr)
+    return 0
+
+
+def _clib_ctype(t, cpu, upper):
+    c = _arg(cpu, 1) & 0xFF
+    if upper and 0x61 <= c <= 0x7A:
+        return c - 0x20
+    if not upper and 0x41 <= c <= 0x5A:
+        return c + 0x20
+    return c
+
+
+def _clib_getenv(t, cpu):
+    # No host environment in the guest: always NULL.
+    return 0
+
+
+def _clib_qsort(t, cpu):
+    # Sorting guest memory through a guest callback is out of scope;
+    # leave the array untouched.
+    return 0
+
+
+def _clib_atexit(t, cpu):
+    return 0
+
+
+def _clib_exit(t, cpu):
+    # Ask the runner to end this process.
+    runner = getattr(t, "runner", None)
+    if runner is not None and hasattr(runner, "exit_process"):
+        try:
+            runner.exit_process(getattr(t, "process", None))
+        except Exception:
+            pass
+    return 0
+
+
+def _clib_printf(t, fmt, args):
+    """Minimal printf: %d %u %x %X %s %c %f %g %p %%."""
+    import re
+    out = []
+    i = 0
+    ai = 0
+    while i < len(fmt):
+        if fmt[i] != "%":
+            out.append(fmt[i]); i += 1; continue
+        m = re.match(r"%([-+ #0]*)(\d*)(?:\.(\d*))?([diuxXscfgp%])", fmt[i:])
+        if not m:
+            out.append(fmt[i]); i += 1; continue
+        flags, width, prec, conv = m.groups()
+        i += m.end()
+        if conv == "%":
+            out.append("%"); continue
+        arg = args[ai] if ai < len(args) else 0
+        ai += 1
+        if conv in ("d", "i"):
+            text = str(_s32(arg))
+        elif conv == "u":
+            text = str(arg & 0xFFFFFFFF)
+        elif conv in ("x", "X"):
+            text = format(arg & 0xFFFFFFFF, "x" if conv == "x" else "X")
+        elif conv == "s":
+            text = _c_str(t, arg).decode("latin-1", "replace")
+        elif conv == "c":
+            text = chr(arg & 0xFF)
+        elif conv in ("f", "g"):
+            import struct as _st
+            f = _st.unpack(">d", _st.pack(">Q", arg))[0] if conv == "f" and arg > 0xFFFFFFFF else float(arg)
+            text = f"{f:.{int(prec) if prec else 6}f}" if conv == "f" else f"{f:g}"
+        elif conv == "p":
+            text = hex(arg)
+        else:
+            text = ""
+        if width:
+            w = int(width)
+            text = text.rjust(w) if "-" not in flags else text.ljust(w)
+        out.append(text)
+    return "".join(out)
+
+
+def _clib_sprintf(t, cpu):
+    # sprintf(char *s, const char *fmt, ...) -> int.  Varargs are r4+.
+    dst = _arg(cpu, 1)
+    fmt = _c_str(t, _arg(cpu, 2)).decode("latin-1", "replace")
+    args = [_arg(cpu, n) for n in range(3, 11)]
+    out = _clib_printf(t, fmt, args)
+    t.mem.write(dst, out.encode("latin-1", "replace") + b"\0")
+    return len(out)
+
+
+def _clib_vsprintf(t, cpu):
+    return _clib_sprintf(t, cpu)
+
+
+def _clib_sscanf(t, cpu):
+    # sscanf(const char *s, const char *fmt, ...) -> int (no conversions).
+    return 0
+
+
+def _clib_time(t, cpu):
+    import time as _time
+    return int(_time.time())
+
+
 HANDLERS = {
+    # StdCLib
+    "longjmp": _no_op, "exit": _clib_exit, "_BreakPoint": _no_op,
+    "__target_for_exit": _no_op, "_IntEnv": _no_op, "__C_phase": _no_op,
+    "_exit_status": _no_op, "__NubAt3": _no_op, "__p_CType": _no_op,
+    "strlen": _clib_strlen, "memset": _clib_memset, "memcpy": _clib_memcpy,
+    "memmove": _clib_memmove, "memcmp": _clib_memcmp,
+    "strcpy": _clib_strcpy, "strncpy": _clib_strncpy, "strcat": _clib_strcat,
+    "strcmp": _clib_strcmp, "strncmp": _clib_strncmp, "strstr": _clib_strstr,
+    "malloc": _clib_malloc, "free": _clib_free,
+    "rand": _clib_rand, "srand": _clib_srand,
+    "abs": _clib_abs, "labs": _clib_labs, "atoi": _clib_atoi,
+    "strtol": _clib_strtol, "getenv": _clib_getenv, "qsort": _clib_qsort,
+    "toupper": lambda t, c: _clib_ctype(t, c, True),
+    "tolower": lambda t, c: _clib_ctype(t, c, False),
+    "atexit": _clib_atexit, "sprintf": _clib_sprintf,
+    "vsprintf": _clib_vsprintf, "sscanf": _clib_sscanf,
+    "time": _clib_time, "setbuf": _no_op, "strftime": _no_op,
+    "localtime": _no_op, "mktime": _no_op, "fopen": _no_op,
+    "fgets": _no_op, "fscanf": _clib_sscanf, "fprintf": _no_op,
+    "fgetpos": _no_op, "fsetpos": _no_op, "fclose": _no_op,
+    "TrapAvailable": _no_op,
     # MathLib / SANE
     "num2dec": _math_num2dec, "dec2num": _math_dec2num,
     "dec2str": _math_dec2str, "str2dec": _math_str2dec,
