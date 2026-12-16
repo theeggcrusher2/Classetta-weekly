@@ -4830,6 +4830,69 @@ HANDLERS.update({
 
 
 # ---------------------------------------------------------------------------
+# Remaining Carbon libraries: Navigation, Windows, Translation, Display,
+# Menus, Controls, URLAccess, IconServices, Sound and Drag.  No-ops for
+# survey purposes; a few return dummy handles or version numbers.
+# ---------------------------------------------------------------------------
+HANDLERS.update({
+    # NavigationLib
+    "NavServicesCanRun": lambda t, c: 1,
+    "NavLibraryVersion": lambda t, c: 0x01100000,
+    "NavGetFile": lambda t, c: 0, "NavChooseFile": lambda t, c: 0,
+    "NavChooseFolder": lambda t, c: 0, "NavPutFile": lambda t, c: 0,
+    "NavGetDefaultDialogOptions": _no_op, "NavDisposeReply": _no_op,
+    "NavLoad": _no_op, "NavUnload": _no_op,
+    "NavAskSaveChanges": _no_op, "NavAskDiscardChanges": _no_op,
+    "NavChooseObject": _no_op, "NavCustomControl": _no_op,
+    # WindowsLib
+    "CreateNewWindow": lambda t, c: 0x1000, "GetWindowBounds": _no_op,
+    "WindowPathSelect": _no_op, "IsWindowPathSelectClick": _no_op,
+    "SetWindowContentColor": _no_op, "TrackWindowProxyDrag": _no_op,
+    "SetWindowModified": _no_op, "IsWindowModified": _no_op,
+    "InvalWindowRect": _no_op, "SetWindowProxyFSSpec": _no_op,
+    "InitFloatingWindows": _no_op, "FrontNonFloatingWindow": lambda t, c: 0,
+    "GetWindowClass": _no_op, "RepositionWindow": _no_op,
+    # Translation
+    "TranslateFile": _no_op, "InstallDesktopResources": _no_op,
+    "PreflightPaulIconInstall": _no_op, "GetDocumentKindString": _no_op,
+    # DisplayLib
+    "DMNewDisplayModeList": lambda t, c: 0x1000,
+    "DMGetIndexedDisplayModeFromList": _no_op,
+    "DMGetDisplayMode": _no_op, "DMDisposeList": _no_op,
+    "DMUseScreenPrefs": _no_op,
+    # MenusLib
+    "SetMenuFont": _no_op, "EnableMenuItem": _no_op,
+    "DisableMenuItem": _no_op, "IsMenuItemEnabled": lambda t, c: 1,
+    # ControlsLib
+    "SetControlViewSize": _no_op, "GetControlRegion": _no_op,
+    "SetControlColorProc": _no_op, "SetControlProperty": _no_op,
+    "GetControlProperty": _no_op,
+    # URLAccessLib
+    "URLGetURLAccessVersion": lambda t, c: 0x01100000,
+    "URLSimpleDownload": _no_op,
+    # IconServicesLib
+    "GetIconRefFromFile": lambda t, c: 0x1000,
+    "GetIconRef": lambda t, c: 0x1000,
+    "RegisterIconRefFromIconFamily": lambda t, c: 0x1000,
+    "ReleaseIconRef": _no_op, "PlotIconRef": _no_op,
+    "IconFamilyToIconSuite": _no_op, "IconRefToIconFamily": _no_op,
+    "PtInIconRef": _no_op, "IconRefToRgn": _no_op, "RectInIconRef": _no_op,
+    # SoundLib
+    "GetCompressionInfo": _no_op, "ParseSndHeader": _no_op,
+    "SndSetInfo": _no_op, "SndGetInfo": _no_op,
+    "UnsignedFixedMulDiv": _no_op,
+    # DragLib
+    "NewDrag": lambda t, c: 0x1000, "DisposeDrag": _no_op,
+    "TrackDrag": _no_op, "AddDragItemFlavor": _no_op,
+    "GetFlavorData": _no_op, "CountDragItems": _no_op,
+    "GetDragItemReferenceNumber": _no_op,
+    "InstallTrackingHandler": _no_op, "InstallReceiveHandler": _no_op,
+    "ShowDragHilite": _no_op, "HideDragHilite": _no_op,
+    "WaitMouseMoved": _no_op,
+})
+
+
+# ---------------------------------------------------------------------------
 # STRuntime (REALbasic): 564 runtime routines from REALbasic-built apps.
 # All are effectively no-ops for survey purposes -- the fallback already
 # returns 0; registering them here just suppresses per-symbol warnings.
@@ -4972,6 +5035,97 @@ _STRUNTIME_SYMBOLS = frozenset({
 })
 
 for _name in _STRUNTIME_SYMBOLS:
+    HANDLERS.setdefault(_name, _no_op)
+
+_MULTIMEDIA_SYMBOLS = frozenset({
+    'AddFilePreview', 'AddMediaSample', 'AddMovieResource', 'AddMovieSelection', 'AddTrackReference',
+    'AddUserData', 'AddUserDataText', 'AlignWindow', 'BeginFullScreen', 'BeginMediaEdits',
+    'CDSequenceDisposeDataSource', 'CDSequenceEnd', 'CDSequenceNewDataSource', 'CDSequenceSetSourceData',
+    'CDSequenceSetTimeBase', 'CloseMovieFile', 'CompSub', 'CompressPicture', 'CompressPictureFile',
+    'CompressSequenceBegin', 'CompressSequenceFrame', 'ConcatMatrix', 'ConvertFileToMovieFile',
+    'ConvertMovieToFile', 'CountUserDataType', 'CreateMovieFile', 'DecompressSequenceBegin',
+    'DecompressSequenceBeginS', 'DecompressSequenceFrame', 'DecompressSequenceFrameS',
+    'DecompressSequenceFrameWhen', 'DeleteMovieSegment', 'DeleteTrackSegment', 'DisposeCodecNameList',
+    'DisposeICMProgressUPP', 'DisposeMCActionFilterWithRefConUPP', 'DisposeMovie', 'DisposeMovieController',
+    'DisposeMovieProgressUPP', 'DisposeMovieTrack', 'DisposeTimeBase', 'DisposeUserData', 'EndFullScreen',
+    'EndMediaEdits', 'EnterMovies', 'ExitMovies', 'FCompressImage', 'FCompressPicture', 'FDecompressImage',
+    'FindCodec', 'FlattenMovie', 'FlattenMovieData', 'GetCodecInfo', 'GetCodecNameList',
+    'GetGraphicsImporterForDataRef', 'GetGraphicsImporterForFile', 'GetGraphicsImporterForFileWithFlags',
+    'GetImageDescriptionCTable', 'GetImageDescriptionExtension', 'GetMaxCompressionSize', 'GetMediaDataSize',
+    'GetMediaDuration', 'GetMediaHandler', 'GetMediaHandlerDescription', 'GetMediaSample',
+    'GetMediaSampleDescription', 'GetMediaTimeScale', 'GetMovieActive', 'GetMovieBox', 'GetMovieDataSize',
+    'GetMovieDuration', 'GetMovieGWorld', 'GetMovieIndTrack', 'GetMovieIndTrackType', 'GetMovieMatrix',
+    'GetMovieNaturalBoundsRect', 'GetMoviePict', 'GetMoviePosterPict', 'GetMoviePosterTime',
+    'GetMoviePreferredRate', 'GetMovieProgressProc', 'GetMovieRate', 'GetMovieTime', 'GetMovieTimeBase',
+    'GetMovieTimeScale', 'GetMovieTrackCount', 'GetMovieUserData', 'GetMoviesError', 'GetNextUserDataType',
+    'GetSoundDescriptionExtension', 'GetTrackDataSize', 'GetTrackDimensions', 'GetTrackDuration',
+    'GetTrackEnabled', 'GetTrackID', 'GetTrackLoadSettings', 'GetTrackMatrix', 'GetTrackMedia',
+    'GetTrackMovie', 'GetTrackNextInterestingTime', 'GetTrackOffset', 'GetTrackReference',
+    'GetTrackReferenceCount', 'GetTrackUserData', 'GetTrackVolume', 'GetUserData', 'GetUserDataItem',
+    'GetUserDataText', 'GoToBeginningOfMovie', 'GoToEndOfMovie', 'GraphicsExportDoExport',
+    'GraphicsExportGetCompressionQuality', 'GraphicsExportGetDefaultFileNameExtension',
+    'GraphicsExportGetDefaultFileTypeAndCreator', 'GraphicsExportGetOutputFileTypeAndCreator',
+    'GraphicsExportGetSettingsAsAtomContainer', 'GraphicsExportGetSettingsAsText',
+    'GraphicsExportGetTargetDataSize', 'GraphicsExportRequestSettings', 'GraphicsExportSetColorSyncProfile',
+    'GraphicsExportSetCompressionQuality', 'GraphicsExportSetInputGWorld', 'GraphicsExportSetInputPicture',
+    'GraphicsExportSetOutputFile', 'GraphicsExportSetOutputFileTypeAndCreator',
+    'GraphicsExportSetOutputHandle', 'GraphicsExportSetResolution',
+    'GraphicsExportSetSettingsFromAtomContainer', 'GraphicsExportSetTargetDataSize',
+    'GraphicsImportDoExportImageFileDialog', 'GraphicsImportDraw', 'GraphicsImportExportImageFile',
+    'GraphicsImportGetAsPicture', 'GraphicsImportGetBoundsRect', 'GraphicsImportGetColorSyncProfile',
+    'GraphicsImportGetDataOffsetAndSize', 'GraphicsImportGetDataReference', 'GraphicsImportGetDefaultMatrix',
+    'GraphicsImportGetExportImageTypeList', 'GraphicsImportGetImageCount',
+    'GraphicsImportGetImageDescription', 'GraphicsImportGetNaturalBounds', 'GraphicsImportReadData',
+    'GraphicsImportSetClip', 'GraphicsImportSetDataFile', 'GraphicsImportSetDataHandle',
+    'GraphicsImportSetDestRect', 'GraphicsImportSetGWorld', 'GraphicsImportSetGraphicsMode',
+    'GraphicsImportSetImageIndex', 'GraphicsImportSetMatrix', 'GraphicsImportSetProgressProc',
+    'GraphicsImportValidate', 'ImageCodecEffectConvertEffectSourceToFormat', 'InsertMediaIntoTrack',
+    'InsertMovieSegment', 'InsertTrackSegment', 'InvokeMovieProgressUPP', 'IsMovieDone', 'MCActivate',
+    'MCClick', 'MCDoAction', 'MCDraw', 'MCEnableEditing', 'MCGetClip', 'MCGetControllerBoundsRect',
+    'MCGetControllerInfo', 'MCGetControllerPort', 'MCGetCurrentTime', 'MCGetIndMovie', 'MCGetVisible',
+    'MCGetWindowRgn', 'MCIdle', 'MCIsPlayerEvent', 'MCMovieChanged', 'MCSetActionFilterWithRefCon',
+    'MCSetClip', 'MCSetControllerBoundsRect', 'MCSetControllerPort', 'MCSetVisible',
+    'MakeImageDescriptionForEffect', 'MakeImageDescriptionForPixMap', 'MakeThumbnailFromPicture',
+    'MakeThumbnailFromPixMap', 'MediaGetName', 'MediaGetSoundEqualizerBandLevels',
+    'MediaSetSoundEqualizerBands', 'MovieExportDoUserDialog', 'MovieExportGetCreatorType',
+    'MovieExportGetFileNameExtension', 'MovieExportGetSettingsAsAtomContainer', 'MovieExportSetProgressProc',
+    'MovieExportSetSettingsFromAtomContainer', 'MovieExportToFile', 'MovieExportValidate',
+    'MovieImportDataRef', 'MovieImportFile', 'MovieImportValidate', 'MoviesTask', 'NewICMProgressUPP',
+    'NewImageGWorld', 'NewMCActionFilterWithRefConUPP', 'NewMovie', 'NewMovieController',
+    'NewMovieFromDataRef', 'NewMovieFromFile', 'NewMovieProgressUPP', 'NewMovieRgnCoverUPP', 'NewMovieTrack',
+    'NewSGDataUPP', 'NewTimeBase', 'NewTrackMedia', 'NewUserData', 'NewUserDataFromHandle', 'OpenMovieFile',
+    'PrerollMovie', 'PreviewShowData', 'PutUserDataIntoHandle', 'QTCopyAtom', 'QTCopyAtomDataToHandle',
+    'QTCopyAtomDataToPtr', 'QTCountChildrenOfType', 'QTCreateStandardParameterDialog',
+    'QTDismissStandardParameterDialog', 'QTDisposeAtomContainer', 'QTDisposeTween', 'QTDoTween',
+    'QTFindChildByID', 'QTFindChildByIndex', 'QTGetAtomDataPtr', 'QTGetEffectsList',
+    'QTGetFileNameExtension', 'QTGetPixMapHandleRowBytes', 'QTGetPixelSize', 'QTInsertChild',
+    'QTIsStandardParameterDialogEvent', 'QTLockContainer', 'QTNewAtomContainer', 'QTNewGWorld', 'QTNewTween',
+    'QTRemoveAtom', 'QTSetAtomData', 'QTStandardParameterDialogDoAction', 'QTUnlockContainer',
+    'QTVRGetQTVRInstance', 'QTVRGetQTVRTrack', 'QTVRGetViewingLimits', 'QTVRSetAngularUnits',
+    'QTVRSetPanAngle', 'RectMatrix', 'RemoveUserData', 'RotateMatrix', 'SCCompressSequenceBegin',
+    'SCCompressSequenceEnd', 'SCCompressSequenceFrame', 'SCGetInfo', 'SCGetSettingsAsText',
+    'SCRequestImageSettings', 'SCRequestSequenceSettings', 'SCSetInfo', 'SCSetSettingsFromAtomContainer',
+    'SCSetTestImagePictHandle', 'SGDisposeChannel', 'SGGetAlignmentProc', 'SGGetChannelBounds',
+    'SGGetChannelSampleDescription', 'SGGetChannelSettings', 'SGGetChannelTimeScale', 'SGGetChannelUsage',
+    'SGGetPreferredPacketSize', 'SGGetSoundInputParameters', 'SGGetSoundInputRate', 'SGGetSrcVideoBounds',
+    'SGGetVideoCompressor', 'SGGetVideoCompressorType', 'SGGetVideoDigitizerComponent', 'SGGetVideoRect',
+    'SGGrabPict', 'SGIdle', 'SGInitialize', 'SGNewChannel', 'SGPause', 'SGPrepare', 'SGRelease',
+    'SGSetAdditionalSoundRates', 'SGSetChannelBounds', 'SGSetChannelPlayFlags', 'SGSetChannelRefCon',
+    'SGSetChannelSettings', 'SGSetChannelUsage', 'SGSetDataOutput', 'SGSetDataProc', 'SGSetDataRef',
+    'SGSetGWorld', 'SGSetPreferredPacketSize', 'SGSetSoundInputParameters', 'SGSetSoundInputRate',
+    'SGSetSoundRecordChunkSize', 'SGSetVideoCompressorType', 'SGSetVideoDigitizerComponent',
+    'SGSetVideoRect', 'SGSettingsDialog', 'SGStartPreview', 'SGStartRecord', 'SGStop', 'SGUpdate',
+    'ScaleMatrix', 'SetCSequencePreferredPacketSize', 'SetDSequenceFlags', 'SetDSequenceMatrix',
+    'SetIdentityMatrix', 'SetMediaInputMap', 'SetMediaTimeScale', 'SetMovieActive', 'SetMovieBox',
+    'SetMovieCoverProcs', 'SetMovieDefaultDataRef', 'SetMovieDisplayClipRgn', 'SetMovieGWorld',
+    'SetMovieMatrix', 'SetMoviePlayHints', 'SetMovieProgressProc', 'SetMovieRate', 'SetMovieSelection',
+    'SetMovieTime', 'SetMovieTimeScale', 'SetMovieTimeValue', 'SetMovieVolume', 'SetTimeBaseFlags',
+    'SetTimeBaseRate', 'SetTimeBaseValue', 'SetTrackEnabled', 'SetTrackLayer', 'SetTrackMatrix',
+    'SetTrackOffset', 'StartMovie', 'StopMovie', 'TextMediaAddTextSample', 'TrackTimeToMediaTime',
+    'TransformFixedPoints', 'TransformPoints', 'TransformRect', 'TranslateMatrix', 'UpdateMovie',
+    'UpdateMovieResource',
+})
+for _name in _MULTIMEDIA_SYMBOLS:
     HANDLERS.setdefault(_name, _no_op)
 
 
