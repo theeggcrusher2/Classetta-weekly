@@ -372,6 +372,25 @@ Robustness improvements identified by comparing macrt with ROMAW
   `TraceSink` (`load`, `compare`, `__eq__`, `__len__`); documented in
   `docs/running-apps.md` with a record/compare example; tested in
   `tests/test_trace.py`.
+- [ ] **Appearance Manager.** Apps that gate on `Gestalt('appr')`
+  (`gestaltAppearanceAttr`) get "selector undefined" from macrt, so
+  they take the pre-Appearance path or stop. `Gestalt('appr')` should
+  report `gestaltAppearanceExists = 0` (and `gestaltAppearanceVersion`
+  `'apvr'` a version), and `RegisterAppearanceClient`,
+  `UnregisterAppearanceClient`, `SetAppearance`, theme drawing and
+  the appearance Apple events need implementing. Support **both the
+  Appearance Manager asset format and the default** — appearance
+  assets include theme resources (`thme`, `THEM`) and the system's
+  appearance/theme files, while the default is the classic System 7
+  desk pattern, black-and-white controls and the Platinum look that
+  macrt draws now. Samples: `Gestalt 'appr'` is asked by BBEdit 4.0
+  and Lite 4.6 (MacAddict 004/041), BBEdit 6.x (MacAddict 053/075),
+  GraphicConverter 4.x PPC (MacAddict 054/070/073/074), QuickTime
+  4.x (MacAddict 048), Outlook Express 5 (MacAddict 049/062/072),
+  Mailsmith 1.5.1 (MacAddict 072), and many more; BBEdit 4.0
+  (`1996.FQ3 Apple Technical Coordinator Toolkit`) fails with
+  system error 12 (`_Unimplemented`) on some runs and runs on others,
+  a timing-dependent path worth pinning down.
 
 ## Future features (recorded, not tasks)
 
