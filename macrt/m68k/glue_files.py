@@ -1006,12 +1006,22 @@ def _pbd_t_get_path(t, pb):
     return noErr
 
 
+def _pbd_noop(t, pb):
+    """PBDT* Desktop Manager traps that macrt doesn't model: return noErr
+    so callers that check the error don't take the _Unimplemented path."""
+    return noErr
+
+
 HFS_DISPATCH = {
     0x01: _open_wd, 0x02: _close_wd, 0x05: _cat_move, 0x06: _dir_create, 0x07: _get_wd_info,
     0x08: _get_fcb_info, 0x09: _get_cat_info, 0x0A: _set_cat_info, 0x0B: _set_vinfo,
     0x10: _lock_range, 0x11: _lock_range, 0x14: _create_file_id, 0x15: _delete_file_id,
     0x16: _resolve_file_id, 0x17: _exchange, 0x18: _cat_search, 0x1A: None,
     0x20: _pbd_t_get_path,
+    0x21: _pbd_noop, 0x22: _pbd_noop, 0x23: _pbd_noop, 0x24: _pbd_noop,
+    0x25: _pbd_noop, 0x26: _pbd_noop, 0x27: _pbd_noop, 0x29: _pbd_noop,
+    0x2a: _pbd_noop, 0x2b: _pbd_noop, 0x2c: _pbd_noop, 0x2d: _pbd_noop,
+    0x2e: _pbd_noop, 0x2f: _pbd_noop,
     0x30: _get_vol_parms,
     0x38: lambda t, pb: _open_deny(t, pb, False), 0x39: lambda t, pb: _open_deny(t, pb, True),
 }
@@ -1034,6 +1044,7 @@ def _hfs_dispatch(t, word):
 
 
 dispatch.RAW[dispatch.trap_key(0xA060)] = _hfs_dispatch
+dispatch.RAW[dispatch.trap_key(0xA260)] = _hfs_dispatch   # 0xA260 shares FSDispatch selectors
 
 
 # =========================================================================
