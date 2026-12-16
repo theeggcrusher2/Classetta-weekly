@@ -5125,7 +5125,93 @@ _MULTIMEDIA_SYMBOLS = frozenset({
     'TransformFixedPoints', 'TransformPoints', 'TransformRect', 'TranslateMatrix', 'UpdateMovie',
     'UpdateMovieResource',
 })
+
+
+# ---------------------------------------------------------------------------
 for _name in _MULTIMEDIA_SYMBOLS:
+    HANDLERS.setdefault(_name, _no_op)
+
+# QuickTimeLib: bound last (highest-frequency deferred library).  The
+# common movie/controller/media routines already exist as no-ops from
+# Apple;Carbon;Multimedia; register the remaining 77 symbols and give
+# a few commonly-branched-on results sensible answers.
+# ---------------------------------------------------------------------------
+HANDLERS.update({
+    "EnterMovies": _no_op, "ExitMovies": _no_op,
+    "GetMoviesError": lambda t, c: 0, "ClearMoviesStickyError": _no_op,
+    "GetMovieDuration": lambda t, c: 0,
+    "GetMovieTimeScale": lambda t, c: 600,
+    "GetMovieTrackCount": lambda t, c: 0,
+    "NewMovieFromFile": lambda t, c: 0x1000,
+    "NewMovieFromHandle": lambda t, c: 0x1000,
+    "OpenMovieFile": lambda t, c: 1,
+    "CreateMovieFile": lambda t, c: 0x1000,
+    "NewMovieController": lambda t, c: 0x1000,
+})
+
+
+_QUICKTIME_SYMBOLS = frozenset({
+    'DisposeMovie', 'CloseMovieFile', 'NewMovieFromFile', 'OpenMovieFile', 'GetMovieDuration',
+    'GetMoviesError', 'MCDoAction', 'GetMovieTimeScale', 'EnterMovies', 'GetMovieTimeBase',
+    'UpdateMovieResource', 'CreateMovieFile', 'AddMovieResource', 'GetTrackMedia',
+    'GetMediaHandlerDescription', 'GetMovieTrackCount', 'GetMovieIndTrack', 'MoviesTask', 'GetTrackEnabled',
+    'SetTrackEnabled', 'GetMovieBox', 'StartMovie', 'ExitMovies', 'CDSequenceEnd', 'SetMovieBox',
+    'NewMovieController', 'DisposeMovieController', 'GetMoviePict', 'GetMaxCompressionSize', 'NewMovieTrack',
+    'NewTrackMedia', 'GetMediaDuration', 'BeginMediaEdits', 'EndMediaEdits', 'AddMediaSample',
+    'InsertMediaIntoTrack', 'GetTrackMovie', 'SCRequestSequenceSettings', 'SCGetInfo', 'SCSetInfo',
+    'GetTrackNextInterestingTime', 'GetTrackDuration', 'GetTrackOffset', 'GetMediaTimeScale',
+    'SCCompressSequenceBegin', 'SCCompressSequenceFrame', 'SCCompressSequenceEnd', 'SetMovieGWorld',
+    'SetMovieTimeScale', 'GetUserData', 'GetMovieUserData', 'IsMovieDone', 'PrerollMovie', 'GetMovieTime',
+    'SetMovieRate', 'SetMovieVolume', 'GetTrackID', 'GetTrackDataSize', 'DecompressSequenceBeginS',
+    'NewTimeBase', 'SetTimeBaseValue', 'DecompressSequenceFrameWhen', 'QTDisposeAtomContainer',
+    'SetTimeBaseRate', 'QTNewAtomContainer', 'CDSequenceSetTimeBase', 'CDSequenceNewDataSource',
+    'CDSequenceSetSourceData', 'MakeImageDescriptionForPixMap', 'QTInsertChild', 'GetMovieRate',
+    'SetMovieActive', 'StopMovie', 'GoToBeginningOfMovie', 'CountUserDataType', 'SCRequestImageSettings',
+    'CompressSequenceBegin', 'CompressSequenceFrame', 'MCDraw', 'MCIdle', 'MCSetControllerPort',
+    'MCSetVisible', 'MCGetIndMovie', 'GetTrackDimensions', 'GraphicsExportSetInputPicture',
+    'GetMoviePosterPict', 'MCGetCurrentTime', 'GraphicsExportGetCompressionQuality',
+    'GraphicsExportSetTargetDataSize', 'GraphicsExportSetOutputFileTypeAndCreator', 'AddUserDataText',
+    'GraphicsExportGetTargetDataSize', 'GraphicsExportSetInputGWorld', 'GraphicsExportRequestSettings',
+    'GetMovieDataSize', 'AddUserData', 'QTCopyAtom', 'GraphicsExportDoExport',
+    'GraphicsExportGetDefaultFileNameExtension', 'GraphicsExportGetOutputFileTypeAndCreator',
+    'RemoveUserData', 'GraphicsExportSetOutputFile', 'SetMediaTimeScale', 'SetTrackOffset',
+    'GraphicsExportSetCompressionQuality', 'GetUserDataText', 'LoadMovieIntoRam', 'UpdateMovie',
+    'MCActivate', 'MCSetActionFilterWithRefCon', 'MCMovieChanged', 'SetMovieTime', 'MCClick',
+    'GetMovieVolume', 'GetMoviePosterTime', 'MCSetMovie', 'MCSetClip', 'ConvertTimeScale',
+    'MCSetControllerAttached', 'SetMoviePreferredRate', 'MCPositionController', 'GetMovieActive',
+    'GetMoviePreferredRate', 'MCGetVisible', 'ClearMoviesStickyError', 'GoToEndOfMovie',
+    'PutMovieIntoHandle', 'SetMovieActiveSegment', 'GetMovieActiveSegment', 'NewMovieFromHandle',
+    'HasMovieChanged', 'SetIdentityMatrix', 'SetMovieTimeValue', 'GetMediaSample', 'TrackTimeToMediaTime',
+    'DecompressImage', 'StandardGetFilePreview', 'SetImageDescriptionCTable', 'TransformRect',
+    'MCSetControllerBoundsRect', 'GetMediaHandler', 'MCGetControllerBoundsRect', 'ConvertFileToMovieFile',
+    'CompressImage', 'GetMovieNextInterestingTime', 'DisposeCallBack', 'CallMeWhen', 'NewCallBack',
+    'NewMovieFromScrap', 'PutMovieOnScrap', 'SetTimeBaseFlags', 'SetMovieMatrix', 'MCIsPlayerEvent',
+    'GetMovieColorTable', 'NewMovieFromDataFork', 'FDecompressImage', 'GetImageDescriptionCTable',
+    'MakeThumbnailFromPixMap', 'GetCompressedPixMapInfo', 'DecompressSequenceBegin',
+    'DecompressSequenceFrame', 'RectMatrix', 'MediaHasCharacteristic', 'GetMovieGWorld',
+    'GetTrackDisplayBoundsRgn', 'DeleteMovieFile', 'GetMovieIndTrackType', 'GetTrackUserData',
+    'DisposeCodecNameList', 'CompressPicture', 'MCGetControllerPort', 'GetCodecNameList', 'GetCodecInfo',
+    'DrawTrimmedPicture', 'SetCompressedPixMapInfo', 'StdPix', 'CustomGetFilePreview', 'AddFilePreview',
+    'SetDSequenceMatrix', 'SetDSequenceAccuracy', 'GetMatrixType', 'TranslateMatrix', 'InverseMatrix',
+    'MediaSetHandlerCapabilities', 'SetMovieDisplayClipRgn', 'GetMovieDisplayBoundsRgn', 'GetMovieMatrix',
+    'GetMovieTrack', 'GetMediaTrack', 'GetMediaSampleDescriptionCount', 'GetMediaSampleReference',
+    'GetUserDataItem', 'SetMovieProgressProc', 'GetMovieSelection', 'SCSetTestImagePixMap',
+    'MovieExportSetSampleDescription', 'GetMediaSampleDescription', 'MovieExportToHandle',
+    'SetDSequenceMask', 'GetMoviePreviewMode', 'GetMovieDisplayClipRgn', 'SetMoviePreviewTime',
+    'SetMoviePosterTime', 'FlattenMovie', 'GetMovieSegmentDisplayBoundsRgn', 'SetMoviePlayHints',
+    'MCSetActionFilter', 'MCGetWindowRgn', 'DisposeTrackMedia', 'MovieImportDoUserDialog',
+    'SetSequenceProgressProc', 'AlignWindow', 'MCEnableEditing', 'DragAlignedGrayRgn', 'ScaleMovieSegment',
+    'AddTextSample', 'EndFullScreen', 'BeginFullScreen', 'GetMediaSampleCount', 'CancelCallBack',
+    'MakeImageDescriptionForEffect', 'SetMovieColorTable', 'GetMoviePreferredVolume',
+    'MCGetControllerBoundsRgn', 'PtInTrack', 'GetSoundMediaBalance', 'GetTrackLayer', 'GetTrackVolume',
+    'SetMovieDrawingCompleteProc', 'MCGetClip', 'MCGetControllerInfo', 'MCIsControllerAttached',
+    'GetTrackMovieBoundsRgn', 'SetSoundMediaBalance', 'NANewNoteChannel', 'NAPlayNote',
+    'NADisposeNoteChannel', 'FCompressImage', 'FCompressPictureFile', 'ConvertMovieToFile',
+    'GraphicsImportSaveAsPicture', 'GraphicsImportGetNaturalBounds', 'GraphicsImportSetClip',
+    'GraphicsImportDraw', 'GraphicsImportSetBoundsRect', 'GraphicsImportSetGWorld',
+    'GetGraphicsImporterForFile', 'MediaGetName',
+})
+for _name in _QUICKTIME_SYMBOLS:
     HANDLERS.setdefault(_name, _no_op)
 
 
