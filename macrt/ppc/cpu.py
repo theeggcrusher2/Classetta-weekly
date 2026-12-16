@@ -58,6 +58,7 @@ from unicorn import (Uc, UcError, UC_PROT_ALL, UC_HOOK_BLOCK,
                      UC_HOOK_CODE)
 from unicorn.ppc_const import (
     UC_PPC_REG_0,
+    UC_PPC_REG_FPR0,
     UC_PPC_REG_PC,
     UC_PPC_REG_LR,
     UC_PPC_REG_CTR,
@@ -282,6 +283,16 @@ class CPU:
             self._changed = True
         else:
             self._reg_write(UC_PPC_REG_0 + n, value & 0xFFFFFFFF)
+
+    def f(self, n: int) -> float:
+        """Floating-point register FPR n (0-31), as a double."""
+        raw = self._reg_read(UC_PPC_REG_FPR0 + n)
+        return struct.unpack(">d", struct.pack(">Q", raw))[0]
+
+    def set_f(self, n: int, value: float) -> None:
+        """Write a double to FPR n (0-31)."""
+        raw = struct.unpack(">Q", struct.pack(">d", value))[0]
+        self._reg_write(UC_PPC_REG_FPR0 + n, raw)
 
     @property
     def pc(self) -> int:
