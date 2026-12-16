@@ -15,9 +15,12 @@ says how big a partition to give it, and its CODE 0 how big an A5 world.
 from __future__ import annotations
 
 import itertools
+import logging
 import struct
 import threading
 import traceback
+
+log = logging.getLogger(__name__)
 from collections import deque
 from typing import TYPE_CHECKING, Callable
 
@@ -170,6 +173,26 @@ class Process:
                 raise ValueError(f"{app.name!r} has no usable resource fork "
                                  f"(error {self.resources.error})")
             self.world.w16(lowmem.CurApRefNum, refnum)
+            if cpu_type == "ppc":
+                # Discover Appearance Manager theme assets ('thme'/'THEM')
+                # in the application's resource fork so apps that gate on
+                # Gestalt('appr') can query the current theme.
+                try:
+                    from macrt.appearance import discover_theme_assets
+                    discovered = discover_theme_assets(self.resources)
+                    if discovered:
+                        names = ", ".join(
+                            f"{a.rtype}:{a.rid}({a.name})" for a in discovered
+                        )
+                        log.info(
+                            "%s: discovered Appearance theme assets: %s",
+                            self.name, names,
+                        )
+                except Exception:
+                    log.warning("%s: Appearance theme discovery failed",
+                                self.name, exc_info=True)
+                    log.warning("%s: Appearance theme discovery failed",
+                                self.name, exc_info=True)
         self.hidden = False
         self.faulted = False                        # its records broke the GUI; it's being stopped
         self.notifications: set[int] = set()        # NMRecs installed (NMInstall)

@@ -3769,6 +3769,88 @@ def _theme_set_appearance(t, cpu):
     return 0
 
 
+def _theme_apply_background(t, cpu):
+    # ApplyThemeBackground(rgn, brush) -> OSStatus: fill the region's
+    # bounding box with the theme brush's color on the current port.
+    from ..toolbox.controls import Painter
+    from ..toolbox.types import Rect
+    from ..toolbox.qdraw import rect_path
+    rgn_handle = _arg(cpu, 1)
+    brush = _arg(cpu, 2)
+    port = t.tb.GetPort()
+    if port is None or rgn_handle == 0:
+        return 0
+    try:
+        rgn_ptr = t.mem.r32(rgn_handle)
+        if rgn_ptr == 0:
+            return 0
+        # Region record: rgnSize (2 bytes), rgnBBox Rect (top,left,bottom,right)
+        top = t.mem.r16s(rgn_ptr + 2)
+        left = t.mem.r16s(rgn_ptr + 4)
+        bottom = t.mem.r16s(rgn_ptr + 6)
+        right = t.mem.r16s(rgn_ptr + 8)
+        rgb = get_theme_brush(brush)
+        color = ((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF)
+        r = Rect(top, left, bottom, right)
+        p = Painter(t.tb.qd, port)
+        p.fill_color(rect_path(r), color)
+    except Exception:
+        pass
+    return 0
+
+
+def _theme_draw_focus_rect(t, cpu):
+    # DrawThemeFocusRect(r, drawFocus) -> OSStatus: draw a focus rectangle
+    # around the given rect.
+    from ..toolbox.controls import Painter
+    from ..toolbox.types import Rect
+    from ..toolbox.qdraw import rect_path
+    r_ptr = _arg(cpu, 1)
+    port = t.tb.GetPort()
+    if port is None or r_ptr == 0:
+        return 0
+    try:
+        top = t.mem.r16s(r_ptr)
+        left = t.mem.r16s(r_ptr + 2)
+        bottom = t.mem.r16s(r_ptr + 4)
+        right = t.mem.r16s(r_ptr + 6)
+        r = Rect(top, left, bottom, right)
+        p = Painter(t.tb.qd, port)
+        p.frame(rect_path(r))
+    except Exception:
+        pass
+    return 0
+
+
+def _theme_draw_focus_region(t, cpu):
+    # DrawThemeFocusRegion(rgn, brush) -> OSStatus: fill the region's
+    # bounding box with the theme brush's color (like ApplyThemeBackground).
+    return _theme_apply_background(t, cpu)
+
+
+def _theme_draw_edit_text_frame(t, cpu):
+    # DrawThemeEditTextFrame(r, state) -> OSStatus: draw an edit text frame.
+    # Minimal: draw a simple frame around the rect.
+    from ..toolbox.controls import Painter
+    from ..toolbox.types import Rect
+    from ..toolbox.qdraw import rect_path
+    r_ptr = _arg(cpu, 1)
+    port = t.tb.GetPort()
+    if port is None or r_ptr == 0:
+        return 0
+    try:
+        top = t.mem.r16s(r_ptr)
+        left = t.mem.r16s(r_ptr + 2)
+        bottom = t.mem.r16s(r_ptr + 4)
+        right = t.mem.r16s(r_ptr + 6)
+        r = Rect(top, left, bottom, right)
+        p = Painter(t.tb.qd, port)
+        p.frame(rect_path(r))
+    except Exception:
+        pass
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # MathLib / SANE.  PowerPC floating-point functions take doubles in FPR1,
 # FPR2 and return a double in FPR1 (or an integer in GPR3 for some).
@@ -4386,10 +4468,10 @@ HANDLERS = {
     "SetControlVisibility": _set_control_visibility,
     "SetKeyboardFocus": _set_keyboard_focus,
     "GetIndexedSubControl": _get_indexed_sub_control,
-    "DrawThemeEditTextFrame": _appearance_void,
-    "DrawThemeFocusRegion": _appearance_void,
-    "DrawThemeFocusRect": _appearance_void,
-    "ApplyThemeBackground": _appearance_void,
+    "DrawThemeEditTextFrame": _theme_draw_edit_text_frame,
+    "DrawThemeFocusRegion": _theme_draw_focus_region,
+    "DrawThemeFocusRect": _theme_draw_focus_rect,
+    "ApplyThemeBackground": _theme_apply_background,
     "SetThemeBackground": _appearance_void,
     "GetThemeBrushAsColor": _theme_color,
     "GetThemeTextColor": _theme_color,

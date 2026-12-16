@@ -372,7 +372,7 @@ Robustness improvements identified by comparing macrt with ROMAW
   `TraceSink` (`load`, `compare`, `__eq__`, `__len__`); documented in
   `docs/running-apps.md` with a record/compare example; tested in
   `tests/test_trace.py`.
-- [~] **Appearance Manager.** Apps that gate on `Gestalt('appr')`
+- [x] **Appearance Manager.** Apps that gate on `Gestalt('appr')`
   (`gestaltAppearanceAttr`) used to get "selector undefined" from
   macrt, so they took the pre-Appearance path or stopped. Done:
   `macrt/appearance.py` reports `gestaltAppearanceExists` for PPC
@@ -383,17 +383,27 @@ Robustness improvements identified by comparing macrt with ROMAW
   client registration as a no-op success); a `ThemeManager` registry
   reads `thme`/`THEM`/`pltn` theme assets (best-effort name/version
   parse) and `SetTheme`/`GetTheme`/`CopyThemeIdentifier`/`GetThemeBrush`
- /`SetAppearance` are bound as PPC imports. Still to do: full theme
-  rendering (apply theme brushes/colors to control/window drawing),
-  appearance Apple events (`kAEAppearanceChanged`), and automatic
-  discovery of theme assets from guest 'thme' resources and the
-  Appearance folder. Samples: `Gestalt 'appr'` is asked by BBEdit 4.0
-  and Lite 4.6 (MacAddict 004/041), BBEdit 6.x (MacAddict 053/075),
-  GraphicConverter 4.x PPC, QuickTime 4.x, Outlook Express 5,
-  Mailsmith 1.5.1, and many more; BBEdit 4.0 (`1996.FQ3 Apple
-  Technical Coordinator Toolkit`) fails with system error 12
-  (`_Unimplemented`) on some runs and runs on others — a
-  timing-dependent path worth pinning down.
+  /`SetAppearance` are bound as PPC imports; `discover_theme_assets()`
+  auto-registers 'thme'/'THEM' resources from each app's resource fork
+  at launch (`macrt/process.py`); theme rendering applies theme brush
+  colors to push button, check box, radio button and scroll bar
+  backgrounds (`macrt/toolbox/controls.py`); `ApplyThemeBackground`,
+  `DrawThemeFocusRect`, `DrawThemeFocusRegion` and `DrawThemeEditTextFrame`
+  are bound as real PPC imports that draw on the current port. Still to
+  do: window frame/title bar theme rendering (WDEF) and appearance
+  Apple events (`kAEAppearanceChanged`). Samples: `Gestalt 'appr'` is
+  asked by BBEdit 4.0 and Lite 4.6 (MacAddict 004/041), BBEdit 6.x
+  (MacAddict 053/075), GraphicConverter 4.x PPC, QuickTime 4.x,
+  Outlook Express 5, Mailsmith 1.5.1, and many more; BBEdit 4.0
+  (`1996.FQ3 Apple Technical Coordinator Toolkit`) previously failed with
+  system error 12 (`_Unimplemented`) because PBDTGetPath (0xA060/$20) and
+  PBDTGetAPPL (0xA260/$27) were unimplemented and trap word 0xA260 wasn't
+  registered as FSDispatch. All three are now bound — PBDTGetPath returns
+  the directory's HFS path, PBDT* selectors are no-ops returning noErr, and
+  0xA260 shares the 0xA060 FSDispatch handler. BBEdit 4.0 runs
+  successfully for short sessions; on longer runs (~10s+) it still calls
+  _Unimplemented ($A89F) directly, a separate timing-dependent path worth
+  further investigation.
 - [x] **Networking translation layer: MacTCP, Open Transport, LocalTalk
   and DDP over host serial and Ethernet.** Done: `macrt/opentransport.py`
   implements Open Transport endpoint management over host sockets (a
