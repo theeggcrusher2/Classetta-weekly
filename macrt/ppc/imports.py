@@ -3542,7 +3542,202 @@ def _make_data_executable(t, cpu):
     return 0  # noErr
 
 
+# ---------------------------------------------------------------------------
+# AppearanceLib (Mac OS 8/9 Platinum look and theme assets).  Control
+# Manager routines route to the 68k glue; theme / focus / accent routines
+# answer sensibly so apps that register as Appearance clients can proceed.
+# ---------------------------------------------------------------------------
+def _appearance_register(t, cpu):
+    """RegisterAppearanceClient() -> OSStatus.  Registration makes an app
+    an Appearance client; macrt's drawing already follows the HIG, so
+    this is a no-op success (as in ROMAW's classic backend)."""
+    return 0  # noErr
+
+
+def _appearance_unregister(t, cpu):
+    """UnregisterAppearanceClient() -> OSStatus.  No-op success."""
+    return 0
+
+
+def _appearance_control(t, cpu, glue_name: str, *args):
+    """Call a 68k Control Manager routine, ignoring failures."""
+    from ..m68k import glue_controls as gc
+    fn = getattr(gc, glue_name, None)
+    if fn is None:
+        return 0
+    try:
+        fn(t, *args)
+        return 0
+    except Exception:
+        return 0
+
+
+def _activate_control(t, cpu):
+    # ActivateControl(ControlHandle, Boolean) -> void
+    return _appearance_control(t, cpu, "HiliteControl", _arg(cpu, 1),
+                               0 if _arg(cpu, 2) else 255)
+
+
+def _deactivate_control(t, cpu):
+    return _appearance_control(t, cpu, "HiliteControl", _arg(cpu, 1), 255)
+
+
+def _draw_control_in_port(t, cpu):
+    # DrawControlInCurrentPort(ControlHandle) -> void
+    return _appearance_control(t, cpu, "Draw1Control", _arg(cpu, 1))
+
+
+def _handle_control_click(t, cpu):
+    # HandleControlClick(ControlHandle, Point, short, ControlActionUPP) -> SInt16
+    from ..m68k.glue_controls import TrackControl
+    try:
+        pt = Point(_s16(_arg(cpu, 3) >> 16), _s16(_arg(cpu, 3)))
+        return TrackControl(t, _arg(cpu, 1), pt, _arg(cpu, 4)) & 0xFFFF
+    except Exception:
+        return 0
+
+
+def _get_control_data(t, cpu):
+    # GetControlData(handle, part, tag, size, buffer, outSize) -> OSErr
+    return 0
+
+
+def _set_control_data(t, cpu):
+    # SetControlData(handle, part, tag, size, buffer) -> OSErr
+    return 0
+
+
+def _get_control_features(t, cpu):
+    # GetControlFeatures(ControlHandle) -> UInt32
+    return 0
+
+
+def _control_bool(t, cpu, value=0):
+    # IsControlVisible / IsControlActive -> Boolean
+    return value
+
+
+def _control_root(t, cpu):
+    # GetRootControl(WindowPtr, ControlHandle*) -> OSErr; root control
+    # of a window.  macrt has no root control; return noErr, nil handle.
+    out = _arg(cpu, 2)
+    if out:
+        t.mem.w32(out, 0)
+    return 0
+
+
+def _embed_control(t, cpu):
+    # EmbedControl(ControlHandle, ControlHandle) -> OSErr; no-op.
+    return 0
+
+
+def _create_root_control(t, cpu):
+    # CreateRootControl(WindowPtr, ControlHandle*) -> OSErr; no-op.
+    out = _arg(cpu, 2)
+    if out:
+        t.mem.w32(out, 0)
+    return 0
+
+
+def _send_control_message(t, cpu):
+    # SendControlMessage(ControlHandle, SInt16, SInt32) -> SInt32
+    return 0
+
+
+def _set_control_visibility(t, cpu):
+    # SetControlVisibility(handle, Boolean, Boolean) -> void
+    return 0
+
+
+def _set_keyboard_focus(t, cpu):
+    # SetKeyboardFocus(WindowPtr, ControlHandle, FocusPart) -> OSStatus
+    return 0
+
+
+def _appearance_void(t, cpu):
+    # Theme drawing / background routines that don't change guest state.
+    return 0
+
+
+def _theme_color(t, cpu):
+    # GetThemeTextColor / GetThemeBrushAsColor / GetThemeAccentColors:
+    # write a black RGBColor to the output and report noErr.
+    out = _arg(cpu, 1)
+    if out:
+        t.mem.w16(out, 0)       # red
+        t.mem.w16(out + 2, 0)   # green
+        t.mem.w16(out + 4, 0)   # blue
+    return 0
+
+
+def _theme_bool(t, cpu):
+    # IsThemeInColor() -> Boolean; theme drawing uses colors on colour
+    # models, so answer for the model.
+    return 1 if getattr(t.system.model, "color", False) else 0
+
+
+def _standard_alert(t, cpu):
+    # StandardAlertmessage) -> DialogItemIndex.  Delegate to the 68k
+    # StopAlert glue, which draws the alert and waits for a click.
+    from ..m68k.glue_dialogs import StopAlert
+    try:
+        return StopAlert(t, _s16(_arg(cpu, 1)), 0) & 0xFFFF
+    except Exception:
+        return 0
+
+
+def _menu_event(t, cpu):
+    # MenuEvent(WindowPtr, Point, EventRecord*) -> Boolean
+    return 0
+
+
+def _get_indexed_sub_control(t, cpu):
+    # GetIndexedSubControl(ControlHandle, SInt16, ControlHandle*) -> OSErr
+    out = _arg(cpu, 3)
+    if out:
+        t.mem.w32(out, 0)
+    return 0
+
+
+def _handle_control_key(t, cpu):
+    # HandleControlKey(ControlHandle, SInt16 keyCode, SInt16 charCode,
+    # SInt16 modifiers) -> Boolean.  No-op.
+    return 0
+
+
 HANDLERS = {
+    # AppearanceLib (Mac OS 8/9 Platinum look and theme assets)
+    "RegisterAppearanceClient": _appearance_register,
+    "UnregisterAppearanceClient": _appearance_unregister,
+    "ActivateControl": _activate_control,
+    "DeactivateControl": _deactivate_control,
+    "DrawControlInCurrentPort": _draw_control_in_port,
+    "HandleControlClick": _handle_control_click,
+    "GetControlData": _get_control_data,
+    "SetControlData": _set_control_data,
+    "GetControlFeatures": _get_control_features,
+    "IsControlVisible": lambda t, c: _control_bool(t, c, 1),
+    "IsControlActive": lambda t, c: _control_bool(t, c, 0),
+    "GetRootControl": _control_root,
+    "CreateRootControl": _create_root_control,
+    "EmbedControl": _embed_control,
+    "SendControlMessage": _send_control_message,
+    "SetControlVisibility": _set_control_visibility,
+    "SetKeyboardFocus": _set_keyboard_focus,
+    "GetIndexedSubControl": _get_indexed_sub_control,
+    "DrawThemeEditTextFrame": _appearance_void,
+    "DrawThemeFocusRegion": _appearance_void,
+    "DrawThemeFocusRect": _appearance_void,
+    "ApplyThemeBackground": _appearance_void,
+    "SetThemeBackground": _appearance_void,
+    "GetThemeBrushAsColor": _theme_color,
+    "GetThemeTextColor": _theme_color,
+    "GetThemeAccentColors": _theme_color,
+    "IsThemeInColor": _theme_bool,
+    "StandardAlert": _standard_alert,
+    "MenuEvent": _menu_event,
+    "SetControlFontStyle": _appearance_void,
+    "HandleControlKey": _handle_control_key,
     # CarbonLib / CFM fragment loading
     "GetMemFragment": _get_mem_fragment, "CloseConnection": _close_connection,
     "MoreMasterPointers": _more_master_pointers,

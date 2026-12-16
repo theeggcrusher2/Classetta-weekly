@@ -592,8 +592,9 @@ def _ostype(s: str) -> int:
 
 
 def gestalt_table(t) -> dict[int, int]:
+    from ..appearance import (APP_ATTR, APP_VERSION, gestalt_attr, gestalt_version)
     model = t.system.model
-    return {_ostype(k): v for k, v in {
+    table = {_ostype(k): v for k, v in {
         "vers": 1,                  # Gestalt's own version
         "sysv": t.system.version,
         "sysa": 2 if t.system.model_key == "ppc" else 1,   # PowerPC or 68k
@@ -649,6 +650,16 @@ def gestalt_table(t) -> dict[int, int]:
         "misc": 0,
         "hdwr": model.hardware,
     }.items()}
+    # Appearance Manager: PPC models report it present (Mac OS 8/9),
+    # 68k models report it absent (System 7).  Only add the selectors
+    # when present, so 68k apps continue to take the System 7 path.
+    attr = gestalt_attr(t.system.model_key)
+    if attr:
+        table[APP_ATTR] = attr
+        ver = gestalt_version(t.system.model_key)
+        if ver is not None:
+            table[APP_VERSION] = ver
+    return table
 
 
 @trap
