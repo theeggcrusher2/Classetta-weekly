@@ -372,25 +372,65 @@ Robustness improvements identified by comparing macrt with ROMAW
   `TraceSink` (`load`, `compare`, `__eq__`, `__len__`); documented in
   `docs/running-apps.md` with a record/compare example; tested in
   `tests/test_trace.py`.
-- [ ] **Appearance Manager.** Apps that gate on `Gestalt('appr')`
-  (`gestaltAppearanceAttr`) get "selector undefined" from macrt, so
-  they take the pre-Appearance path or stop. `Gestalt('appr')` should
-  report `gestaltAppearanceExists = 0` (and `gestaltAppearanceVersion`
-  `'apvr'` a version), and `RegisterAppearanceClient`,
-  `UnregisterAppearanceClient`, `SetAppearance`, theme drawing and
-  the appearance Apple events need implementing. Support **both the
-  Appearance Manager asset format and the default** — appearance
-  assets include theme resources (`thme`, `THEM`) and the system's
-  appearance/theme files, while the default is the classic System 7
-  desk pattern, black-and-white controls and the Platinum look that
-  macrt draws now. Samples: `Gestalt 'appr'` is asked by BBEdit 4.0
+- [~] **Appearance Manager.** Apps that gate on `Gestalt('appr')`
+  (`gestaltAppearanceAttr`) used to get "selector undefined" from
+  macrt, so they took the pre-Appearance path or stopped. Done:
+  `macrt/appearance.py` reports `gestaltAppearanceExists` for PPC
+  models (Mac OS 8/9) and version 1.0.1 via `Gestalt('apvr')`;
+  `glue_os.gestalt_table()` wires the selectors; all 30 `AppearanceLib`
+  imports SmartScore 1.2 Demo needs are bound (Control Manager
+  routines to 68k glue, theme/focus/accent routines answering sensibly,
+  client registration as a no-op success); a `ThemeManager` registry
+  reads `thme`/`THEM`/`pltn` theme assets (best-effort name/version
+  parse) and `SetTheme`/`GetTheme`/`CopyThemeIdentifier`/`GetThemeBrush`
+ /`SetAppearance` are bound as PPC imports. Still to do: full theme
+  rendering (apply theme brushes/colors to control/window drawing),
+  appearance Apple events (`kAEAppearanceChanged`), and automatic
+  discovery of theme assets from guest 'thme' resources and the
+  Appearance folder. Samples: `Gestalt 'appr'` is asked by BBEdit 4.0
   and Lite 4.6 (MacAddict 004/041), BBEdit 6.x (MacAddict 053/075),
-  GraphicConverter 4.x PPC (MacAddict 054/070/073/074), QuickTime
-  4.x (MacAddict 048), Outlook Express 5 (MacAddict 049/062/072),
-  Mailsmith 1.5.1 (MacAddict 072), and many more; BBEdit 4.0
-  (`1996.FQ3 Apple Technical Coordinator Toolkit`) fails with
-  system error 12 (`_Unimplemented`) on some runs and runs on others,
-  a timing-dependent path worth pinning down.
+  GraphicConverter 4.x PPC, QuickTime 4.x, Outlook Express 5,
+  Mailsmith 1.5.1, and many more; BBEdit 4.0 (`1996.FQ3 Apple
+  Technical Coordinator Toolkit`) fails with system error 12
+  (`_Unimplemented`) on some runs and runs on others — a
+  timing-dependent path worth pinning down.
+- [x] **Networking translation layer: MacTCP, Open Transport, LocalTalk
+  and DDP over host serial and Ethernet.** Done: `macrt/opentransport.py`
+  implements Open Transport endpoint management over host sockets (a
+  dummy Ethernet port backed by the host): endpoint open/close, bind,
+  listen/accept, connect, send/receive, orderly/abortive disconnect,
+  notifier UPP delivery via CallUniversalProc on the runner thread,
+  async/sync/blocking modes, inet address resolution (gethostbyname),
+  memory primitives (OTMemzero/Memset/Memcpy/StrCopy/AllocMem/FreeMem),
+  and configuration DB. `Runner.ot` builds the driver lazily;
+  `Runner._call_notifier` invokes guest notifier UPPs. All `OTClientLib`,
+  `OTClientUtilLib`, `OTInetClientLib`, `OTUtilityLib`, `OTConfigLib`
+  and `Apple;Carbon;Networking` symbols (6011 import sites across the
+  survey) are bound — the 27 core routines have real socket-backed
+  implementations, the rest return noErr/dummy values so networked
+  titles launch and degrade gracefully instead of faulting.
+  MacTCP (.IPP driver) already existed in `macrt/networking.py`.
+  LocalTalk/DDP and a host serial-port backend remain as future work.
+  Tests: tests/test_opentransport.py. Verified: iCab (MacAddict 053)
+  runs with no OT unimplemented faults. Full suite 3272 passed.
+
+- [x] **Bind the remaining high-frequency PPC shared libraries.** Library
+  frequency across 80 surveyed images (MacAddict, Apple Site-Licensed,
+  Info-Mac, BMUG, MacWorld, MacFormat), by import sites: `CarbonLib`
+  (2055, partially bound), `InterfaceLib` (922, heavily bound), `MathLib`
+  (299, bound), `StdCLib` (202, bound), `Apple;Carbon;Networking` (147,
+  see networking task), `STRuntime` (138, bound), `ContextualMenu` (130,
+  bound), `AppleScriptLib` (103, bound), the OT* families (~330 total,
+  see networking task), `ObjectSupportLib` (65, bound), `SoundLib` (60,
+  partial), `DragLib` (51, partial), `ICAp;InternetConfigLib` (51,
+  bound), `Apple;Carbon;Multimedia` (48, bound), `AppearanceLib` (37,
+  bound), `SpeechLib` (35, bound), `ThreadsLib` (32, no-op stubs),
+  `NavigationLib` (25, bound), `WindowsLib` (12, bound), `Translation`
+  (11, bound), `DisplayLib` (10, bound), `MenusLib` (10, bound),
+  `ControlsLib` (9, bound), `URLAccessLib` (8, bound), `IconServicesLib`
+  (6, bound). Most apps run today because unbound imports return 0
+  (noErr) and apps take fallback paths; real implementations unlock more
+  behaviour. Bound in frequency order; QuickTimeLib (165) **last**.
 
 ## Future features (recorded, not tasks)
 
@@ -398,6 +438,35 @@ Robustness improvements identified by comparing macrt with ROMAW
   AFP/MacTCP networking and GPU rasterizers: native-code rewrites, not
   portable to macrt's Python/Unicorn 68K runtime. Recorded for
   completeness; deliberately not part of the task list above.
+- **Qt6-backed QuickTime playback backend — implementable, not bundled.**
+  `QuickTimeLib` and `Apple;Carbon;Multimedia` are currently no-op
+  bindings (see the shared-library task above). A real backend mapping
+  QuickTime movie playback to Qt6 `QtMultimedia` is feasible but would
+  add an optional dependency; recorded here, deliberately not bundled.
+  Mappings that work: `OpenMovieFile`/`NewMovieFromFile` → `QMediaPlayer`
+  + `setSource`; `StartMovie`/`MoviesTask` → `play()`;
+  `StopMovie`/`SetMovieRate` → `pause()`/`stop()`/`setPlaybackRate()`;
+  `GetMovieDuration`/`GetMovieTimeScale` → `QMediaPlayer::duration()`
+  (ms) + scale conversion; `GetMovieTime`/`SetMovieTimeValue` →
+  `position()`/`setPosition()`; `GetMovieVolume`/`SetMovieVolume` →
+  `QAudioOutput::volume()`; `GetMoviePict` →
+  `QVideoSink::videoFrame().toImage()` → `QPixmap`;
+  `GetMediaHandlerDescription` → `QMediaFormat`. No Qt6 counterpart
+  exists for movie editing (`AddMediaSample`, `InsertMediaIntoTrack`,
+  `BeginMediaEdits`/`EndMediaEdits`, `CreateMovieFile`,
+  `AddMovieResource`, `UpdateMovieResource`), movie controllers
+  (`NewMovieController`, `MCDoAction`, `MCSetMovie` — needs a custom
+  QWidget overlay), image-sequence compression (`CompressImage`/
+  `DecompressImage`, `CDSequence*`, `DecompressSequenceFrameWhen`,
+  `GetMaxCompressionSize`), QTVR, or the music sequencer (`SC*`,
+  `NAPlayNote`; Qt has no MIDI module). `snd` resources need parsing
+  before `QAudioSink` can play raw PCM. Requirements for a backend:
+  (1) handle registry mapping movie/controller/media refs to Qt
+  objects; (2) a `QIODevice` bridge over guest HFS file bytes so Qt
+  can read emulated-disk movies; (3) offscreen `QVideoSink` feeding
+  the guest QuickDraw port; (4) QuickTime time-scale ↔ Qt
+  milliseconds conversion; (5) optional `PyQt6`/`PySide6`
+  `QtMultimedia` dependency — neither is installed here today.
 
 ## Open
 

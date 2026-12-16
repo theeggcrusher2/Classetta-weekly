@@ -34,6 +34,7 @@ import struct
 from dataclasses import dataclass, field
 
 from ..pef import PefImportedSymbol
+from ..opentransport import OTInetAddress, OTEndpoint, kOTBadReferenceErr, kOTNoError
 
 SC_INSTRUCTION = 0x44000002     # sc (system call), level 0
 
@@ -3705,7 +3706,667 @@ def _handle_control_key(t, cpu):
     return 0
 
 
+# ---------------------------------------------------------------------------
+# Appearance Manager theme routines.  These operate on the global
+# ThemeManager (macrt.appearance): themes discovered from thme/THEM/pltn
+# assets in guest resources.  SetTheme/GetTheme/CopyThemeIdentifier let an
+# app select and read the current theme; GetThemeBrush answers a brush
+# color; SetAppearance toggles platinum on/off.
+# ---------------------------------------------------------------------------
+from ..appearance import (ThemeAsset, add_theme_asset, theme_assets,
+                          current_theme, set_theme, copy_theme_identifier,
+                          get_theme_brush, K_THEME_DATA, K_THEME_PLATINUM,
+                          K_THEME_CUSTOM, K_THEME_SOUNDTRACK)
+
+
+def _theme_set_theme(t, cpu):
+    # SetTheme(themeHandle) -> OSStatus: themeHandle is a handle to a
+    # ThemeRecord.  macrt stores themes by (rtype, rid); accept a dummy
+    # non-zero handle and select the first registered theme.
+    if theme_assets():
+        set_theme(theme_assets()[0])
+        return 0
+    return -1  # paramErr: no themes registered
+
+
+def _theme_get_theme(t, cpu):
+    # GetTheme(themeHandle*) -> OSStatus: write the current theme handle
+    # out.  Return 0 (nil handle) when none selected.
+    out = _arg(cpu, 1)
+    cur = current_theme()
+    if out and cur is not None:
+        t.mem.w32(out, 0x1000)  # dummy non-zero theme handle
+    return 0
+
+
+def _theme_copy_theme_identifier(t, cpu):
+    # CopyThemeIdentifier(identifierPtr) -> OSStatus: write a Pascal string
+    # naming the current theme.
+    out = _arg(cpu, 1)
+    ident = copy_theme_identifier() or "Platinum"
+    data = ident.encode("mac_roman", "replace")
+    if out:
+        t.mem.w8(out, min(len(data), 255))
+        t.mem.write(out + 1, data)
+    return 0
+
+
+def _theme_get_theme_brush(t, cpu):
+    # GetThemeBrush(brush, color*) -> OSStatus: write an RGBColor (6 bytes:
+    # red, green, blue as big-endian shorts) to color.
+    brush = _arg(cpu, 1)
+    out = _arg(cpu, 2)
+    value = get_theme_brush(brush)
+    if out:
+        t.mem.w16(out, (value >> 16) & 0xFFFF)   # red
+        t.mem.w16(out + 2, (value >> 8) & 0xFFFF)  # green
+        t.mem.w16(out + 4, value & 0xFFFF)       # blue
+    return 0
+
+
+def _theme_set_appearance(t, cpu):
+    # SetAppearance(appearance) -> OSStatus: platinum on/off.  No-op.
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# MathLib / SANE.  PowerPC floating-point functions take doubles in FPR1,
+# FPR2 and return a double in FPR1 (or an integer in GPR3 for some).
+# ---------------------------------------------------------------------------
+import math as _math
+
+
+def _math_unary(name: str):
+    """A one-argument math function: FPR1 -> FPR1."""
+    fn = getattr(_math, name)
+    def handler(t, cpu):
+        try:
+            cpu.set_f(1, fn(cpu.f(1)))
+        except (ValueError, OverflowError, ZeroDivisionError):
+            cpu.set_f(1, float("nan"))
+        return 0
+    return handler
+
+
+def _math_binary(name: str):
+    """A two-argument math function: FPR1, FPR2 -> FPR1."""
+    fn = getattr(_math, name)
+    def handler(t, cpu):
+        try:
+            cpu.set_f(1, fn(cpu.f(1), cpu.f(2)))
+        except (ValueError, OverflowError, ZeroDivisionError):
+            cpu.set_f(1, float("nan"))
+        return 0
+    return handler
+
+
+def _math_sqrt(t, cpu):
+    try:
+        cpu.set_f(1, _math.sqrt(cpu.f(1)))
+    except ValueError:
+        cpu.set_f(1, 0.0)
+    return 0
+
+
+def _math_pow(t, cpu):
+    try:
+        cpu.set_f(1, _math.pow(cpu.f(1), cpu.f(2)))
+    except (ValueError, OverflowError, ZeroDivisionError):
+        cpu.set_f(1, float("nan"))
+    return 0
+
+
+def _math_ldexp(t, cpu):
+    # ldexp(x, i): double in FPR1, int in GPR3
+    try:
+        cpu.set_f(1, _math.ldexp(cpu.f(1), _s32(cpu.r(3))))
+    except (OverflowError, ValueError):
+        cpu.set_f(1, float("nan"))
+    return 0
+
+
+def _math_frexp(t, cpu):
+    # frexp(x, int *exp): double in FPR1, pointer in GPR3
+    try:
+        m, e = _math.frexp(cpu.f(1))
+        cpu.set_f(1, m)
+        if cpu.r(3):
+            t.mem.w32(cpu.r(3), e & 0xFFFFFFFF)
+    except (ValueError, OverflowError):
+        cpu.set_f(1, 0.0)
+    return 0
+
+
+def _math_modf(t, cpu):
+    # modf(x, double *iptr): double in FPR1, pointer in GPR3
+    try:
+        frac, ip = _math.modf(cpu.f(1))
+        cpu.set_f(1, frac)
+        if cpu.r(3):
+            t.mem.write(cpu.r(3), struct.pack(">d", ip))
+    except (ValueError, OverflowError):
+        cpu.set_f(1, 0.0)
+    return 0
+
+
+def _math_pi(t, cpu):
+    cpu.set_f(1, _math.pi)
+    return 0
+
+
+def _math_nan(t, cpu):
+    cpu.set_f(1, float("nan"))
+    return 0
+
+
+def _math_inf(t, cpu):
+    cpu.set_f(1, float("inf"))
+    return 0
+
+
+def _math_fpclassify(t, cpu):
+    # __fpclassifyd(double) -> int in GPR3
+    x = cpu.f(1)
+    if _math.isnan(x):
+        cpu.set_r(3, 2)
+    elif _math.isinf(x):
+        cpu.set_r(3, 1)
+    elif x == 0:
+        cpu.set_r(3, 0)
+    else:
+        cpu.set_r(3, 3)
+    return 0
+
+
+def _math_pred(t, cpu, pred):
+    cpu.set_r(3, 1 if pred(cpu.f(1)) else 0)
+    return 0
+
+
+def _math_noop(t, cpu):
+    # FPU environment / rounding-mode routines: no-op success
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# SANE decimal conversions (MathLib).  struct decform {char style, char pad,
+# short digits}; struct decimal {char sgn, char pad, short exp,
+# {unsigned char length, unsigned char text[36], unsigned char pad} sig}.
+# The significand's implied decimal point sits after its first digit, so
+# value = (-1)^sgn * 0.d1d2...dn * 10^(exp+1).
+# ---------------------------------------------------------------------------
+SIGDIGLEN = 36
+FLOATDECIMAL, FIXEDDECIMAL = 0, 1
+
+
+def _cstring(t, addr: int, limit: int = 256) -> bytes:
+    out = bytearray()
+    for i in range(limit):
+        b = t.mem.r8(addr + i)
+        if not b:
+            break
+        out.append(b)
+    return bytes(out)
+
+
+def _write_decimal(t, d: int, value: float, style: int, digits: int) -> None:
+    """Format ``value`` into a SANE decimal record at ``d``."""
+    sgn = 1 if value < 0 or (value == 0 and struct.pack(">d", value)[0] & 0x80) else 0
+    x = abs(value)
+    if style == FIXEDDECIMAL:
+        s = f"{x:.{min(digits, 40)}f}"
+    else:
+        s = f"{x:.{min(max(digits, 1), 40)}g}"
+    # Normalise to a digit string and an exponent (implied point after d1).
+    if "e" in s or "E" in s:
+        mant, _, exp_s = s.lower().partition("e")
+        e = int(exp_s)
+    else:
+        mant, e = s, 0
+    intpart, dot, fracpart = mant.partition(".")
+    if intpart.lstrip("0"):
+        digits_s = (intpart + fracpart).lstrip("0")
+        exp10 = len(intpart.lstrip("0")) - 1 + e
+    else:
+        digits_s = fracpart.lstrip("0")
+        lead = len(fracpart) - len(digits_s)
+        exp10 = -lead - 1 + e
+    if not digits_s:
+        digits_s, exp10 = "0", 0
+    digits_s = digits_s[:SIGDIGLEN]
+    t.mem.w8(d, sgn)
+    t.mem.w16(d + 2, exp10 & 0xFFFF)
+    t.mem.w8(d + 4, len(digits_s))
+    t.mem.write(d + 5, digits_s.encode("ascii"))
+
+
+def _decimal_value(t, d: int) -> float:
+    """Decode a SANE decimal record at ``d`` into a float."""
+    sgn = t.mem.r8(d)
+    exp10 = t.mem.r16s(d + 2)
+    n = t.mem.r8(d + 4)
+    text = t.mem.read(d + 5, min(n, SIGDIGLEN)).decode("latin-1", "replace")
+    if not text:
+        return 0.0
+    significand = float(text) / (10.0 ** (len(text) - 1))
+    value = significand * (10.0 ** exp10)
+    return -value if sgn else value
+
+
+def _math_num2dec(t, cpu):
+    # num2dec(const decform *f, double x, decimal *d): f=r3, x=FPR1, d=r4.
+    # A floating-point argument uses FPR1 and does not consume a GPR slot.
+    f = _arg(cpu, 1)
+    style = t.mem.r8(f) if f else FLOATDECIMAL
+    digits = t.mem.r16s(f + 2) if f else 6
+    _write_decimal(t, _arg(cpu, 2), cpu.f(1), style & 0xFF, digits)
+    return 0
+
+
+def _math_dec2num(t, cpu):
+    # dec2num(const decimal *d) -> double in FPR1; d=r3
+    cpu.set_f(1, _decimal_value(t, _arg(cpu, 1)))
+    return 0
+
+
+def _math_dec2str(t, cpu):
+    # dec2str(const decform *f, const decimal *d, char *s): r3,r4,r5
+    f, d, s = _arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3)
+    style = t.mem.r8(f) if f else FLOATDECIMAL
+    digits = t.mem.r16s(f + 2) if f else 6
+    value = _decimal_value(t, d)
+    if (style & 0xFF) == FIXEDDECIMAL:
+        out = f"{value:.{min(digits, 40)}f}"
+    else:
+        out = f"{value:.{min(max(digits, 1), 40)}g}"
+    t.mem.write(s, out.encode("ascii") + b"\0")
+    return 0
+
+
+def _math_str2dec(t, cpu):
+    # str2dec(const char *s, short *ix, decimal *d, short *valid): r3-r6
+    s, ix, d, valid = (_arg(cpu, n) for n in range(1, 5))
+    raw = _cstring(t, s).decode("latin-1", "replace")
+    import re
+    m = re.match(r"\s*([+-]?)(\d*\.?\d*)([eE][+-]?\d+)?", raw)
+    consumed = m.end() if m and m.group(2) else 0
+    num_s = (m.group(2) or "0") if m else "0"
+    if m and m.group(3):
+        num_s += m.group(3).replace("D", "e").replace("d", "e")
+    try:
+        value = float(num_s)
+    except ValueError:
+        value = 0.0
+    if m and m.group(1) == "-":
+        value = -value
+    _write_decimal(t, d, value, FLOATDECIMAL, SIGDIGLEN)
+    if ix:
+        t.mem.w16(ix, consumed & 0xFFFF)
+    if valid:
+        t.mem.w16(valid, 0 if consumed else 1)  # 0 = valid
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# StdCLib: the classic Mac stdio/string/heap library.  Arguments are in
+# r3, r4, ... and results in r3; guest memory is addressed through t.mem.
+# ---------------------------------------------------------------------------
+def _c_str(t, addr, limit=4096):
+    return _cstring(t, addr, limit)
+
+
+def _c_strlen(t, addr, limit=4096):
+    n = 0
+    while n < limit and t.mem.r8(addr + n):
+        n += 1
+    return n
+
+
+def _clib_strlen(t, cpu):
+    return _c_strlen(t, _arg(cpu, 1))
+
+
+def _clib_memset(t, cpu):
+    dst, c, n = _arg(cpu, 1), _arg(cpu, 2) & 0xFF, _arg(cpu, 3)
+    data = bytes([c]) * min(n, 1 << 20)
+    t.mem.write(dst, data)
+    return dst
+
+
+def _clib_memcpy(t, cpu):
+    dst, src, n = _arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3)
+    t.mem.write(dst, t.mem.read(src, min(n, 1 << 20)))
+    return dst
+
+
+def _clib_memmove(t, cpu):
+    return _clib_memcpy(t, cpu)
+
+
+def _clib_memcmp(t, cpu):
+    a, b, n = _arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3)
+    ba = t.mem.read(a, min(n, 1 << 20))
+    bb = t.mem.read(b, min(n, 1 << 20))
+    for x, y in zip(ba, bb):
+        if x != y:
+            return (x - y) & 0xFFFFFFFF
+    return 0
+
+
+def _clib_strcpy(t, cpu):
+    dst, src = _arg(cpu, 1), _arg(cpu, 2)
+    data = _c_str(t, src) + b"\0"
+    t.mem.write(dst, data)
+    return dst
+
+
+def _clib_strncpy(t, cpu):
+    dst, src, n = _arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3)
+    data = _c_str(t, src, n)
+    data = (data + b"\0" * n)[:n]
+    t.mem.write(dst, data)
+    return dst
+
+
+def _clib_strcat(t, cpu):
+    dst, src = _arg(cpu, 1), _arg(cpu, 2)
+    at = _c_strlen(t, dst)
+    t.mem.write(dst + at, _c_str(t, src) + b"\0")
+    return dst
+
+
+def _clib_strcmp(t, cpu):
+    a = _c_str(t, _arg(cpu, 1))
+    b = _c_str(t, _arg(cpu, 2))
+    return (a > b) - (a < b) & 0xFFFFFFFF
+
+
+def _clib_strncmp(t, cpu):
+    n = _arg(cpu, 3)
+    a = _c_str(t, _arg(cpu, 1), n)
+    b = _c_str(t, _arg(cpu, 2), n)
+    return ((a > b) - (a < b)) & 0xFFFFFFFF
+
+
+def _clib_strstr(t, cpu):
+    hay = _c_str(t, _arg(cpu, 1))
+    needle = _c_str(t, _arg(cpu, 2))
+    i = hay.find(needle)
+    return _arg(cpu, 1) + i if i >= 0 else 0
+
+
+def _clib_malloc(t, cpu):
+    return _heap(t).new_ptr(_arg(cpu, 1) & 0xFFFFFFFF, clear=True)
+
+
+def _clib_free(t, cpu):
+    try:
+        _heap(t).dispose_ptr(_arg(cpu, 1))
+    except Exception:
+        pass
+    return 0
+
+
+_clib_seed = 1
+
+
+def _clib_srand(t, cpu):
+    global _clib_seed
+    _clib_seed = _arg(cpu, 1) or 1
+    return 0
+
+
+def _clib_rand(t, cpu):
+    global _clib_seed
+    # Park-Miller minimal standard generator
+    _clib_seed = (_clib_seed * 16807) % 0x7FFFFFFF
+    return _clib_seed & 0x7FFFFFFF
+
+
+def _clib_abs(t, cpu):
+    v = _s32(_arg(cpu, 1))
+    return abs(v) & 0xFFFFFFFF
+
+
+def _clib_labs(t, cpu):
+    return _clib_abs(t, cpu)
+
+
+def _clib_atoi(t, cpu):
+    import re
+    s = _c_str(t, _arg(cpu, 1)).decode("latin-1", "replace").lstrip()
+    m = re.match(r"[+-]?\d+", s)
+    return int(m.group()) & 0xFFFFFFFF if m else 0
+
+
+def _clib_strtol(t, cpu):
+    import re
+    s_addr, endptr, base = _arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3)
+    s = _c_str(t, s_addr).decode("latin-1", "replace").lstrip()
+    base = base or 10
+    m = re.match(r"[+-]?[0-9a-zA-Z]+", s)
+    if m:
+        try:
+            value = int(m.group(), base)
+            if endptr:
+                t.mem.w32(endptr, s_addr + len(s) - len(s.lstrip()) + m.end())
+            return value & 0xFFFFFFFF
+        except ValueError:
+            pass
+    if endptr:
+        t.mem.w32(endptr, s_addr)
+    return 0
+
+
+def _clib_ctype(t, cpu, upper):
+    c = _arg(cpu, 1) & 0xFF
+    if upper and 0x61 <= c <= 0x7A:
+        return c - 0x20
+    if not upper and 0x41 <= c <= 0x5A:
+        return c + 0x20
+    return c
+
+
+def _clib_getenv(t, cpu):
+    # No host environment in the guest: always NULL.
+    return 0
+
+
+def _clib_qsort(t, cpu):
+    # Sorting guest memory through a guest callback is out of scope;
+    # leave the array untouched.
+    return 0
+
+
+def _clib_atexit(t, cpu):
+    return 0
+
+
+def _clib_exit(t, cpu):
+    # Ask the runner to end this process.
+    runner = getattr(t, "runner", None)
+    if runner is not None and hasattr(runner, "exit_process"):
+        try:
+            runner.exit_process(getattr(t, "process", None))
+        except Exception:
+            pass
+    return 0
+
+
+def _clib_printf(t, fmt, args):
+    """Minimal printf: %d %u %x %X %s %c %f %g %p %%."""
+    import re
+    out = []
+    i = 0
+    ai = 0
+    while i < len(fmt):
+        if fmt[i] != "%":
+            out.append(fmt[i]); i += 1; continue
+        m = re.match(r"%([-+ #0]*)(\d*)(?:\.(\d*))?([diuxXscfgp%])", fmt[i:])
+        if not m:
+            out.append(fmt[i]); i += 1; continue
+        flags, width, prec, conv = m.groups()
+        i += m.end()
+        if conv == "%":
+            out.append("%"); continue
+        arg = args[ai] if ai < len(args) else 0
+        ai += 1
+        if conv in ("d", "i"):
+            text = str(_s32(arg))
+        elif conv == "u":
+            text = str(arg & 0xFFFFFFFF)
+        elif conv in ("x", "X"):
+            text = format(arg & 0xFFFFFFFF, "x" if conv == "x" else "X")
+        elif conv == "s":
+            text = _c_str(t, arg).decode("latin-1", "replace")
+        elif conv == "c":
+            text = chr(arg & 0xFF)
+        elif conv in ("f", "g"):
+            import struct as _st
+            f = _st.unpack(">d", _st.pack(">Q", arg))[0] if conv == "f" and arg > 0xFFFFFFFF else float(arg)
+            text = f"{f:.{int(prec) if prec else 6}f}" if conv == "f" else f"{f:g}"
+        elif conv == "p":
+            text = hex(arg)
+        else:
+            text = ""
+        if width:
+            w = int(width)
+            text = text.rjust(w) if "-" not in flags else text.ljust(w)
+        out.append(text)
+    return "".join(out)
+
+
+def _clib_sprintf(t, cpu):
+    # sprintf(char *s, const char *fmt, ...) -> int.  Varargs are r4+.
+    dst = _arg(cpu, 1)
+    fmt = _c_str(t, _arg(cpu, 2)).decode("latin-1", "replace")
+    args = [_arg(cpu, n) for n in range(3, 11)]
+    out = _clib_printf(t, fmt, args)
+    t.mem.write(dst, out.encode("latin-1", "replace") + b"\0")
+    return len(out)
+
+
+def _clib_vsprintf(t, cpu):
+    return _clib_sprintf(t, cpu)
+
+
+def _clib_sscanf(t, cpu):
+    # sscanf(const char *s, const char *fmt, ...) -> int (no conversions).
+    return 0
+
+
+def _clib_time(t, cpu):
+    import time as _time
+    return int(_time.time())
+
+
+# ---------------------------------------------------------------------------
+# Open Transport helpers.  An OTAddress in guest memory is {addr_ptr, len};
+# the address it points to is an OTInetAddress (16 bytes).  Helpers read
+# it and return an OTInetAddress, or None when it can't be parsed.
+# ---------------------------------------------------------------------------
+def _ot_address(t, cpu, n: int) -> OTInetAddress | None:
+    addr_ptr = _arg(cpu, n)
+    if not addr_ptr:
+        return None
+    try:
+        blk = t.mem.read(addr_ptr, 8)
+        ptr = (blk[0] << 24) | (blk[1] << 16) | (blk[2] << 8) | blk[3]
+        ln = (blk[4] << 24) | (blk[5] << 16) | (blk[6] << 8) | blk[7]
+        if ptr:
+            data = t.mem.read(ptr, min(ln or 16, 16))
+        else:
+            data = t.mem.read(addr_ptr + 8, 16)
+        return OTInetAddress.unpack(data)
+    except Exception:
+        return None
+
+
+def _ot_endpoint(t, cpu) -> OTEndpoint | None:
+    ep = t.ot._get_endpoint(_arg(cpu, 1))
+    return ep
+
+
+def _ot_out_ref(t, cpu, handle: int, n: int) -> None:
+    out = _arg(cpu, n)
+    if out:
+        t.mem.w32(out, handle)
+
+
+def _cstr(t, addr: int, limit: int = 256) -> bytes:
+    out = bytearray()
+    for i in range(limit):
+        b = t.mem.r8(addr + i)
+        if not b:
+            break
+        out.append(b)
+    return bytes(out)
+
+
 HANDLERS = {
+    # StdCLib
+    "longjmp": _no_op, "exit": _clib_exit, "_BreakPoint": _no_op,
+    "__target_for_exit": _no_op, "_IntEnv": _no_op, "__C_phase": _no_op,
+    "_exit_status": _no_op, "__NubAt3": _no_op, "__p_CType": _no_op,
+    "strlen": _clib_strlen, "memset": _clib_memset, "memcpy": _clib_memcpy,
+    "memmove": _clib_memmove, "memcmp": _clib_memcmp,
+    "strcpy": _clib_strcpy, "strncpy": _clib_strncpy, "strcat": _clib_strcat,
+    "strcmp": _clib_strcmp, "strncmp": _clib_strncmp, "strstr": _clib_strstr,
+    "malloc": _clib_malloc, "free": _clib_free,
+    "rand": _clib_rand, "srand": _clib_srand,
+    "abs": _clib_abs, "labs": _clib_labs, "atoi": _clib_atoi,
+    "strtol": _clib_strtol, "getenv": _clib_getenv, "qsort": _clib_qsort,
+    "toupper": lambda t, c: _clib_ctype(t, c, True),
+    "tolower": lambda t, c: _clib_ctype(t, c, False),
+    "atexit": _clib_atexit, "sprintf": _clib_sprintf,
+    "vsprintf": _clib_vsprintf, "sscanf": _clib_sscanf,
+    "time": _clib_time, "setbuf": _no_op, "strftime": _no_op,
+    "localtime": _no_op, "mktime": _no_op, "fopen": _no_op,
+    "fgets": _no_op, "fscanf": _clib_sscanf, "fprintf": _no_op,
+    "fgetpos": _no_op, "fsetpos": _no_op, "fclose": _no_op,
+    "TrapAvailable": _no_op,
+    # MathLib / SANE
+    "num2dec": _math_num2dec, "dec2num": _math_dec2num,
+    "dec2str": _math_dec2str, "str2dec": _math_str2dec,
+    "dec2d": _math_dec2num, "dec2f": _math_dec2num,
+    "dec2s": lambda t, c: (c.set_r(3, int(_decimal_value(t, _arg(c, 1))) & 0xFFFF), 0)[1],
+    "dec2l": lambda t, c: (c.set_r(3, int(_decimal_value(t, _arg(c, 1))) & 0xFFFFFFFF), 0)[1],
+    "sqrt": _math_sqrt, "pow": _math_pow,
+    "sin": _math_unary("sin"), "cos": _math_unary("cos"),
+    "tan": _math_unary("tan"), "asin": _math_unary("asin"),
+    "acos": _math_unary("acos"), "atan": _math_unary("atan"),
+    "sinh": _math_unary("sinh"), "cosh": _math_unary("cosh"),
+    "tanh": _math_unary("tanh"),
+    "exp": _math_unary("exp"), "log": _math_unary("log"),
+    "log10": _math_unary("log10"), "log2": _math_unary("log2"),
+    "exp2": _math_unary("exp2"), "expm1": _math_unary("expm1"),
+    "log1p": _math_unary("log1p"),
+    "floor": _math_unary("floor"), "ceil": _math_unary("ceil"),
+    "trunc": _math_unary("trunc"), "fabs": _math_unary("fabs"),
+    "rint": lambda t, c: (c.set_f(1, float(_math.rint(c.f(1)))), 0)[1],
+    "round": lambda t, c: (c.set_f(1, float(_math.floor(c.f(1) + 0.5))), 0)[1],
+    "atan2": _math_binary("atan2"), "fmod": _math_binary("fmod"),
+    "remainder": _math_binary("remainder"),
+    "ldexp": _math_ldexp, "frexp": _math_frexp, "modf": _math_modf,
+    "pi": _math_pi, "nan": _math_nan, "__inf": _math_inf,
+    "__fpclassifyd": _math_fpclassify,
+    "__isfinited": lambda t, c: _math_pred(t, c, lambda x: not (_math.isnan(x) or _math.isinf(x))),
+    "__isnand": lambda t, c: _math_pred(t, c, _math.isnan),
+    "__isnan": lambda t, c: _math_pred(t, c, _math.isnan),
+    "__signbitd": lambda t, c: _math_pred(t, c, lambda x: _math.copysign(1.0, x) < 0),
+    "copysign": _math_binary("copysign"),
+    "fmax": lambda t, c: (c.set_f(1, max(c.f(1), c.f(2))), 0)[1],
+    "fmin": lambda t, c: (c.set_f(1, min(c.f(1), c.f(2))), 0)[1],
+    "scalb": _math_ldexp,
+    "logb": lambda t, c: (c.set_f(1, float(_math.floor(_math.log2(abs(c.f(1)))))), 0)[1],
+    "compound": lambda t, c: (c.set_f(1, c.f(1) * c.f(2)), 0)[1],
+    "rinttol": lambda t, c: (c.set_r(3, int(_math.rint(c.f(1))) & 0xFFFFFFFF), 0)[1],
+    "roundtol": lambda t, c: (c.set_r(3, int(_math.floor(c.f(1) + 0.5)) & 0xFFFFFFFF), 0)[1],
+    "remquo": _math_noop, "annuity": _math_noop, "randomx": _math_noop,
+    "fesetround": _math_noop, "fegetround": _math_noop,
+    "fetestexcept": _math_noop, "feclearexcept": _math_noop,
+    "dtox80": _math_noop, "x80told": _math_noop, "ldtox80": _math_noop,
+    "x80tod": _math_noop,
     # AppearanceLib (Mac OS 8/9 Platinum look and theme assets)
     "RegisterAppearanceClient": _appearance_register,
     "UnregisterAppearanceClient": _appearance_unregister,
@@ -3738,6 +4399,11 @@ HANDLERS = {
     "MenuEvent": _menu_event,
     "SetControlFontStyle": _appearance_void,
     "HandleControlKey": _handle_control_key,
+    "SetTheme": _theme_set_theme,
+    "GetTheme": _theme_get_theme,
+    "CopyThemeIdentifier": _theme_copy_theme_identifier,
+    "GetThemeBrush": _theme_get_theme_brush,
+    "SetAppearance": _theme_set_appearance,
     # CarbonLib / CFM fragment loading
     "GetMemFragment": _get_mem_fragment, "CloseConnection": _close_connection,
     "MoreMasterPointers": _more_master_pointers,
@@ -4232,6 +4898,869 @@ HANDLERS = {
     "RuntimeAddString": _runtime_alloc, "RuntimeListAddRow": _no_op,
     "RuntimeBackgroundTask": _no_op, "RuntimeStackCheck": _no_op,
 }
+
+
+# ---------------------------------------------------------------------------
+# Smaller Carbon libraries: ContextualMenu, Internet Config, AppleScript
+# (OSA), Speech and Apple Event object support.  Most routines are no-ops
+# for survey purposes; the few that return values answer noErr / dummy.
+# ---------------------------------------------------------------------------
+HANDLERS.update({
+    # ContextualMenu
+    "ReloadContextualMenuPlugins": _no_op, "InitContextualMenus": _no_op,
+    "IsShowContextualMenuClick": _no_op, "ContextualMenuSelect": _no_op,
+    # ICAp;InternetConfigLib
+    "ICLaunchURL": _no_op, "ICFindConfigFile": _no_op, "ICStop": _no_op,
+    "ICStart": _no_op, "ICGetPref": _no_op, "ICSetPref": _no_op,
+    "ICGetMapEntry": _no_op, "ICGetSeed": _no_op, "ICCountMapEntries": _no_op,
+    "ICEnd": _no_op, "ICMapTypeCreator": _no_op, "ICBegin": _no_op,
+    "ICMapFilename": _no_op, "ICEditPreferences": _no_op,
+    "ICFindPrefHandle": _no_op,
+    # AppleScriptLib (OSA)
+    "OSADispose": _no_op, "OSAExecute": _no_op, "OSALoad": _no_op,
+    "OSAScriptError": _no_op, "OSAStore": _no_op, "OSADisplay": _no_op,
+    "OSAGetSource": _no_op, "OSASetActiveProc": _no_op, "OSACompile": _no_op,
+    "OSAGetScriptInfo": _no_op, "OSASetSendProc": _no_op, "OSAMakeContext": _no_op,
+    "OSADoEvent": _no_op, "OSAExecuteEvent": _no_op, "OSACoerceToDesc": _no_op,
+    "ASGetHandler": _no_op, "OSAGetStorageType": _no_op, "ASInit": _no_op,
+    # SpeechLib
+    "DisposeSpeechChannel": _no_op, "NewSpeechChannel": lambda t, c: 0x1000,
+    "SpeakText": _no_op, "GetVoiceDescription": _no_op,
+    "SpeechBusy": _no_op, "GetIndVoice": _no_op,
+    "CountVoices": lambda t, c: 1, "SetSpeechInfo": _no_op,
+    "StopSpeech": _no_op, "ContinueSpeech": _no_op,
+    "SetSpeechRate": _no_op, "SpeakString": _no_op,
+    "GetSpeechRate": _no_op, "PauseSpeechAt": _no_op,
+    "UseDictionary": _no_op, "SpeakBuffer": _no_op,
+    "SpeechManagerVersion": _no_op, "SetSpeechPitch": _no_op,
+    # ObjectSupportLib (missing pieces; AE* already bound elsewhere)
+    "AEResolve": _no_op, "CreateObjSpecifier": _no_op,
+    "CreateOffsetDescriptor": _no_op, "CreateRangeDescriptor": _no_op,
+    "AECallObjectAccessor": _no_op, "AEDisposeToken": _no_op,
+    "AERemoveObjectAccessor": _no_op,
+})
+
+
+# ---------------------------------------------------------------------------
+# Remaining Carbon libraries: Navigation, Windows, Translation, Display,
+# Menus, Controls, URLAccess, IconServices, Sound and Drag.  No-ops for
+# survey purposes; a few return dummy handles or version numbers.
+# ---------------------------------------------------------------------------
+HANDLERS.update({
+    # NavigationLib
+    "NavServicesCanRun": lambda t, c: 1,
+    "NavLibraryVersion": lambda t, c: 0x01100000,
+    "NavGetFile": lambda t, c: 0, "NavChooseFile": lambda t, c: 0,
+    "NavChooseFolder": lambda t, c: 0, "NavPutFile": lambda t, c: 0,
+    "NavGetDefaultDialogOptions": _no_op, "NavDisposeReply": _no_op,
+    "NavLoad": _no_op, "NavUnload": _no_op,
+    "NavAskSaveChanges": _no_op, "NavAskDiscardChanges": _no_op,
+    "NavChooseObject": _no_op, "NavCustomControl": _no_op,
+    # WindowsLib
+    "CreateNewWindow": lambda t, c: 0x1000, "GetWindowBounds": _no_op,
+    "WindowPathSelect": _no_op, "IsWindowPathSelectClick": _no_op,
+    "SetWindowContentColor": _no_op, "TrackWindowProxyDrag": _no_op,
+    "SetWindowModified": _no_op, "IsWindowModified": _no_op,
+    "InvalWindowRect": _no_op, "SetWindowProxyFSSpec": _no_op,
+    "InitFloatingWindows": _no_op, "FrontNonFloatingWindow": lambda t, c: 0,
+    "GetWindowClass": _no_op, "RepositionWindow": _no_op,
+    # Translation
+    "TranslateFile": _no_op, "InstallDesktopResources": _no_op,
+    "PreflightPaulIconInstall": _no_op, "GetDocumentKindString": _no_op,
+    # DisplayLib
+    "DMNewDisplayModeList": lambda t, c: 0x1000,
+    "DMGetIndexedDisplayModeFromList": _no_op,
+    "DMGetDisplayMode": _no_op, "DMDisposeList": _no_op,
+    "DMUseScreenPrefs": _no_op,
+    # MenusLib
+    "SetMenuFont": _no_op, "EnableMenuItem": _no_op,
+    "DisableMenuItem": _no_op, "IsMenuItemEnabled": lambda t, c: 1,
+    # ControlsLib
+    "SetControlViewSize": _no_op, "GetControlRegion": _no_op,
+    "SetControlColorProc": _no_op, "SetControlProperty": _no_op,
+    "GetControlProperty": _no_op,
+    # URLAccessLib
+    "URLGetURLAccessVersion": lambda t, c: 0x01100000,
+    "URLSimpleDownload": _no_op,
+    # IconServicesLib
+    "GetIconRefFromFile": lambda t, c: 0x1000,
+    "GetIconRef": lambda t, c: 0x1000,
+    "RegisterIconRefFromIconFamily": lambda t, c: 0x1000,
+    "ReleaseIconRef": _no_op, "PlotIconRef": _no_op,
+    "IconFamilyToIconSuite": _no_op, "IconRefToIconFamily": _no_op,
+    "PtInIconRef": _no_op, "IconRefToRgn": _no_op, "RectInIconRef": _no_op,
+    # SoundLib
+    "GetCompressionInfo": _no_op, "ParseSndHeader": _no_op,
+    "SndSetInfo": _no_op, "SndGetInfo": _no_op,
+    "UnsignedFixedMulDiv": _no_op,
+    # DragLib
+    "NewDrag": lambda t, c: 0x1000, "DisposeDrag": _no_op,
+    "TrackDrag": _no_op, "AddDragItemFlavor": _no_op,
+    "GetFlavorData": _no_op, "CountDragItems": _no_op,
+    "GetDragItemReferenceNumber": _no_op,
+    "InstallTrackingHandler": _no_op, "InstallReceiveHandler": _no_op,
+    "ShowDragHilite": _no_op, "HideDragHilite": _no_op,
+    "WaitMouseMoved": _no_op,
+})
+
+
+# ---------------------------------------------------------------------------
+# STRuntime (REALbasic): 564 runtime routines from REALbasic-built apps.
+# All are effectively no-ops for survey purposes -- the fallback already
+# returns 0; registering them here just suppresses per-symbol warnings.
+_STRUNTIME_SYMBOLS = frozenset({
+    'ApplicationQuit', 'BinaryStreamClose', 'BinaryStreamEOF', 'BinaryStreamGetLength',
+    'BinaryStreamGetPosition', 'BinaryStreamRead', 'BinaryStreamReadDouble', 'BinaryStreamReadLong',
+    'BinaryStreamReadPString', 'BinaryStreamSetLength', 'BinaryStreamSetPosition', 'BinaryStreamWrite',
+    'BinaryStreamWriteDouble', 'BinaryStreamWriteLong', 'BinaryStreamWritePString', 'BitwiseAnd',
+    'BitwiseOr', 'BitwiseXor', 'ControlVisibleSetter', 'DisableAutoWaitCursor', 'DragItemDrag',
+    'DragItemFolderItemAvailable', 'DragItemGetMacData', 'DragItemMacDataAvailable', 'DragItemNextItem',
+    'DragItemPictureAvailable', 'DragItemSetMacData', 'DragItemTextAvailable', 'FPToInt',
+    'FindInterfaceVTableCode', 'FindVTableCode', 'FolderChild', 'FolderItemAppendTextFile',
+    'FolderItemCopyFileTo', 'FolderItemCreateAsFolder', 'FolderItemCreateBinaryFile',
+    'FolderItemCreateTextFile', 'FolderItemDelete', 'FolderItemItem', 'FolderItemLaunch',
+    'FolderItemMoveFileTo', 'FolderItemOpenBinaryFile', 'FolderItemOpenImage', 'FolderItemOpenMovie',
+    'FolderItemOpenStyledEditField', 'FolderItemOpenTextFile', 'FolderItemTrueItem', 'FolderTrueChild',
+    'GlobalShowURL', 'IntToFP', 'IsCMMClick', 'RuntimeAbs', 'RuntimeAddIntegerScriptParam',
+    'RuntimeAddIntegerXCMDParam', 'RuntimeAddString', 'RuntimeAddStringScriptParam',
+    'RuntimeAddStringXCMDParam', 'RuntimeArrayCreateAddIndex', 'RuntimeArrayStartReadAccess',
+    'RuntimeArrayStartWriteAccess', 'RuntimeBackgroundTask', 'RuntimeBeep', 'RuntimeCeil',
+    'RuntimeCheckCast', 'RuntimeCloneControlReference', 'RuntimeCloneMenu', 'RuntimeCloseMenuItem',
+    'RuntimeCloseWindow', 'RuntimeCompleteParamScriptExecute', 'RuntimeCompleteParamScriptFunction',
+    'RuntimeCompleteParamXCMDExecute', 'RuntimeCompleteParamXFCNExecute', 'RuntimeControlArrayItemReference',
+    'RuntimeControlFetch', 'RuntimeControlReference', 'RuntimeControlRefresh', 'RuntimeControlRefreshRect',
+    'RuntimeCos', 'RuntimeCreateArray', 'RuntimeCreateFastBooleanArray', 'RuntimeCreateWindow',
+    'RuntimeDirectReadDoubleArray', 'RuntimeDirectReadIntArray', 'RuntimeDirectReadObjectArray',
+    'RuntimeDirectReadStringArray', 'RuntimeDirectWriteDoubleArray', 'RuntimeDirectWriteIntArray',
+    'RuntimeDirectWriteObjectArray', 'RuntimeDirectWriteStringArray', 'RuntimeDisposeFastBooleanArray',
+    'RuntimeDisposeIntArray', 'RuntimeDisposeObjectArray', 'RuntimeDisposeStringArray',
+    'RuntimeDoubleArrayAppend', 'RuntimeEnableMenu', 'RuntimeExp', 'RuntimeFastArrayUBound',
+    'RuntimeFastReadBoolArray', 'RuntimeFastWriteBoolArray', 'RuntimeFindHookCode', 'RuntimeFloor',
+    'RuntimeGetFolderItem', 'RuntimeGetOpenFolderItem', 'RuntimeGetRow', 'RuntimeGetSaveFolderItem',
+    'RuntimeGraphicsClearRect', 'RuntimeGraphicsDrawLine', 'RuntimeGraphicsDrawOval',
+    'RuntimeGraphicsDrawPicture', 'RuntimeGraphicsDrawRect', 'RuntimeGraphicsDrawRoundRect',
+    'RuntimeGraphicsDrawString', 'RuntimeGraphicsFillOval', 'RuntimeGraphicsFillRect',
+    'RuntimeGraphicsFillRoundRect', 'RuntimeGraphicsNextPage', 'RuntimeGraphicsStringWidth',
+    'RuntimeGraphicsTextAscent', 'RuntimeGraphicsTextHeight', 'RuntimeHSV', 'RuntimeHex',
+    'RuntimeHideWindow', 'RuntimeInit', 'RuntimeIntArrayAppend', 'RuntimeIntArrayInsert',
+    'RuntimeIntArrayRemove', 'RuntimeListAddParent', 'RuntimeListAddRow', 'RuntimeListEmpty',
+    'RuntimeListInsertRow', 'RuntimeLockObject', 'RuntimeLockString', 'RuntimeLog', 'RuntimeMax',
+    'RuntimeMediaPlay', 'RuntimeMediaStop', 'RuntimeMenuArrayReference', 'RuntimeMenuReference',
+    'RuntimeMicroseconds', 'RuntimeMin', 'RuntimeMsgBox', 'RuntimeNewObject', 'RuntimeNilObject',
+    'RuntimeObjectArrayAppend', 'RuntimeObjectArrayInsert', 'RuntimeObjectArrayRemove', 'RuntimeObjectIsa',
+    'RuntimeOpenPrinter', 'RuntimeOpenPrinterDialog', 'RuntimePictureReference', 'RuntimePopupAddRow',
+    'RuntimePopupAddSeparator', 'RuntimePopupCountGetter', 'RuntimePopupEmpty', 'RuntimePopupGetRow',
+    'RuntimePopupInsertRow', 'RuntimePopupRemoveRow', 'RuntimePopupSelectionGetter',
+    'RuntimePopupSelectionSetter', 'RuntimePow', 'RuntimeRGB', 'RuntimeRaiseException',
+    'RuntimeReadIntArray', 'RuntimeReadObjectArray', 'RuntimeRedimIntArrayLevel',
+    'RuntimeRedimObjectArrayLevel', 'RuntimeRedimStringArrayLevel', 'RuntimeRemoveRow',
+    'RuntimeReraiseException', 'RuntimeRound', 'RuntimeRun', 'RuntimeScriptExecute', 'RuntimeSetFocus',
+    'RuntimeSetRow', 'RuntimeShowModal', 'RuntimeShowWindow', 'RuntimeSin', 'RuntimeSqrt',
+    'RuntimeStackCheck', 'RuntimeStartParamScript', 'RuntimeStartParamXCMD', 'RuntimeStringArrayAppend',
+    'RuntimeStringArrayInsert', 'RuntimeStringArrayRemove', 'RuntimeStringArraySort', 'RuntimeStringCompare',
+    'RuntimeTicks', 'RuntimeUBound', 'RuntimeUnlockObject', 'RuntimeUnlockString', 'RuntimeWriteIntArray',
+    'RuntimeWriteObjectArray', 'SocketConnect', 'SocketReadAll', 'SocketWrite', 'StringAsc', 'StringChr',
+    'StringCountFields', 'StringDBCSAsc', 'StringDBCSChr', 'StringDBCSInStr', 'StringDBCSLeft',
+    'StringDBCSLen', 'StringDBCSMid2', 'StringDBCSMid3', 'StringDBCSRight', 'StringFormat', 'StringInStr',
+    'StringInStrB', 'StringLCase', 'StringLeft', 'StringLen', 'StringMid2', 'StringMid3', 'StringNthField',
+    'StringReplace', 'StringReplaceAll', 'StringRight', 'StringStr', 'StringStrCompare', 'StringToCString',
+    'StringToOSType', 'StringToPString', 'StringUCase', 'StringVal', 'TextInputStreamClose',
+    'TextInputStreamEOF', 'TextInputStreamReadAll', 'TextInputStreamReadLine', 'TextOutputStreamClose',
+    'TextOutputStreamWrite', 'TextOutputStreamWriteLine', 'WindowVisibleGetter', 'WindowVisibleSetter',
+    'appMouseCursorSetter', 'appResourceForkGetter', 'appleEventDescListAppendFolderItem',
+    'appleEventGetStringParam', 'appleEventReplyIntegerSetter', 'appleEventSend', 'appleEventSetDescParam',
+    'appleEventSetFolderItemParam', 'appleEventSetStringParam', 'asyncModifierKeyGetter',
+    'canvasBackdropSetter', 'canvasGraphicsGetter', 'canvasScroll', 'checkBoxTextFontSetter',
+    'checkBoxTextSizeSetter', 'checkBoxTitleSetter', 'checkBoxValueGetter', 'checkBoxValueSetter',
+    'clipboardAddMacData', 'clipboardClose', 'clipboardMacData', 'clipboardMacDataAvailable',
+    'clipboardPictureAvailable', 'clipboardPictureGetter', 'clipboardSetText', 'clipboardTextAvailable',
+    'clipboardTextGetter', 'clipboardTextSetter', 'collectionAdd', 'collectionCount', 'collectionIdxItem',
+    'collectionItem', 'collectionKeyRemove', 'contextualMenuAddRow', 'contextualMenuAddSeparator',
+    'contextualMenuOpen', 'contextualMenuResetContent', 'controlAcceptFileDrop', 'controlAcceptMacDataDrop',
+    'controlEnabledGetter', 'controlEnabledSetter', 'controlMouseCursorSetter', 'controlNewDragItem',
+    'controlVisibleGetter', 'controlWindowGetter', 'ctlPosGetter', 'ctlPosSetter', 'dateFieldGetter',
+    'dateFieldSetter', 'dateStringGetter', 'dateTotalSecondsGetter', 'dateTotalSecondsSetter',
+    'dictionaryHasKey', 'dictionaryValueGetter', 'dictionaryValueSetter', 'dragItemFolderItemGetter',
+    'dragItemFolderItemSetter', 'dragItemPictureGetter', 'dragItemTextGetter', 'dragItemTextSetter',
+    'editBoldSetter', 'editLimitTextSetter', 'editPasswordGetter', 'editPasswordSetter',
+    'editReadOnlyGetter', 'editScrollPositionSetter', 'editSelBoldSetter', 'editSelLengthGetter',
+    'editSelLengthSetter', 'editSelStartGetter', 'editSelStartSetter', 'editSelTextColorSetter',
+    'editSelTextFontGetter', 'editSelTextSetter', 'editSelTextSizeSetter', 'editSetTextAndStyle',
+    'editStyleTextPrinter', 'editTextColorSetter', 'editTextFontGetter', 'editTextFontSetter',
+    'editTextGetter', 'editTextSetter', 'editTextSizeGetter', 'editTextSizeSetter', 'fileAbsolutePathGetter',
+    'fileAliasGetter', 'fileCountGetter', 'fileDirectoryGetter', 'fileExistsGetter', 'fileMacCreatorGetter',
+    'fileMacCreatorSetter', 'fileMacTypeGetter', 'fileMacTypeSetter', 'fileNameGetter', 'fileNameSetter',
+    'fileRFSizeGetter', 'fileSizeGetter', 'fileVisibleGetter', 'fileVisibleSetter',
+    'folderCreateResourceFork', 'folderFindFolder', 'folderGetCreation', 'folderGetModified',
+    'folderOpenResourceFork', 'folderParentGetter', 'folderSetCreation', 'folderSetModified',
+    'formAcceptFileDrop', 'formAcceptMacDataDrop', 'formAcceptTextDrop', 'formDrawInto',
+    'formMouseCursorSetter', 'formNewDragItem', 'formRefresh', 'formRefreshRect', 'getAppObject',
+    'getAppleMenuFolder', 'getApplicationSupportFolder', 'getArrowCursor', 'getDesktopFolder',
+    'getExtensionsFolder', 'getFillColor', 'getFontCount', 'getFontName', 'getFontTextEncoding',
+    'getInternetTextEncoding', 'getKeyboardObject', 'getMouseDown', 'getMouseX', 'getMouseY',
+    'getNamedObjectDescriptor', 'getPreferencesFolder', 'getScreen', 'getScreenCount',
+    'getStartupItemsFolder', 'getSystemFolder', 'getSystemObject', 'getTemporaryItemsFolder',
+    'getTextConverter', 'getTextEncoding', 'getTrashFolder', 'getUserCancelled', 'getVolume',
+    'getVolumeCount', 'getWatchCursor', 'getWindow', 'getWindowCount', 'graphicsBoldSetter',
+    'graphicsDrawCautionIcon', 'graphicsDrawNoteIcon', 'graphicsDrawStopIcon', 'graphicsForeColorGetter',
+    'graphicsForeColorSetter', 'graphicsHeightGetter', 'graphicsItalicSetter', 'graphicsPenHeightSetter',
+    'graphicsPenWidthSetter', 'graphicsPixelGetter', 'graphicsPixelSetter', 'graphicsTextFontGetter',
+    'graphicsTextFontSetter', 'graphicsTextSizeGetter', 'graphicsTextSizeSetter', 'graphicsUnderlineSetter',
+    'graphicsWidthGetter', 'groupCaptionSetter', 'guessJapaneseEncoding', 'keyboardAsyncKeyDown',
+    'listCellAlignmentOffsetSetter', 'listCellCheckGetter', 'listCellCheckSetter', 'listCellTypeSetter',
+    'listColumnAlignmentSetter', 'listColumnCountSetter', 'listColumnTypeGetter', 'listColumnTypeSetter',
+    'listCountGetter', 'listGetCell', 'listGetExpanded', 'listGetSelected', 'listLastIndexGetter',
+    'listSelectionGetter', 'listSelectionSetter', 'listSetCell', 'listSetCellBold', 'listSetCellItalic',
+    'listSetExpanded', 'listSetRowPicture', 'listSetSelected', 'listTextFontSetter', 'listTextGetter',
+    'listTextSizeSetter', 'mediaControllerLoopingSetter', 'mediaControllerPalindromeSetter',
+    'mediaMovieSetter', 'memoryBlockGetPtr', 'memoryGetByte', 'memoryGetCString', 'memoryGetLong',
+    'memoryGetPString', 'memoryGetPtr', 'memoryGetShort', 'memoryGetUShort', 'memorySetByte',
+    'memorySetCString', 'memorySetLong', 'memorySetPString', 'memorySetShort', 'menuItemCommandKeySetter',
+    'menuItemTextGetter', 'menuItemTextSetter', 'modifierKeyGetter', 'movieBaseHeightGetter',
+    'movieBaseWidthGetter', 'movieHandleGetter', 'newAppleEventObject', 'newMemoryBlock', 'newPicture',
+    'objSetter', 'objectToVariant', 'paneBoolSetter', 'paneIntGetter', 'paneIntSetter', 'paneShortSetter',
+    'paneStringGetter', 'paneStringSetter', 'pictureGraphicsGetter', 'pictureHeightGetter',
+    'pictureMaskGetter', 'pictureRGBSurfaceGetter', 'pictureTransparentSetter', 'pictureWidthGetter',
+    'popupTextFontSetter', 'popupTextGetter', 'popupTextSizeSetter', 'printerSetupPageSetup',
+    'progressMaximumGetter', 'progressMaximumSetter', 'progressValueGetter', 'progressValueSetter',
+    'pushButtonCancelSetter', 'pushButtonDefaultGetter', 'pushButtonDefaultSetter', 'pushButtonPush',
+    'pushButtonTextFontGetter', 'pushButtonTextFontSetter', 'pushButtonTextSizeGetter',
+    'pushButtonTextSizeSetter', 'pushButtonTitleGetter', 'pushButtonTitleSetter', 'radioTextFontSetter',
+    'radioTextSizeSetter', 'radioTitleSetter', 'radioValueGetter', 'radioValueSetter', 'readColorBlue',
+    'readColorGreen', 'readColorHue', 'readColorRed', 'readColorSaturation', 'resourceForkAddPicture',
+    'resourceForkAddResource', 'resourceForkClose', 'resourceForkGetCicn', 'resourceForkGetCursor',
+    'resourceForkGetNamedPicture', 'resourceForkGetNamedResource', 'resourceForkGetPicture',
+    'resourceForkGetResource', 'resourceForkRemoveResource', 'resourceForkResourceCount',
+    'resourceForkResourceID', 'resourceForkResourceName', 'rgbSurfaceGetPixel', 'rgbSurfaceSetPixel', 'rnd',
+    'runCStr', 'runTrim', 'screenDepthGetter', 'screenHeightGetter', 'screenLeftGetter', 'screenTopGetter',
+    'screenWidthGetter', 'scrollerPropGetter', 'scrollerPropSetter', 'selectColor', 'socketClose',
+    'socketLastErrorCode', 'socketLocalAddressGetter', 'socketLookahead', 'socketPoll', 'socketRead',
+    'soundPlay', 'spriteSurfaceClose', 'spriteSurfaceGraphicsGetter', 'spriteSurfaceRun',
+    'staticAttributeSetter', 'staticCaptionSetter', 'staticTextColorSetter', 'staticTextFontSetter',
+    'staticTextSizeSetter', 'stringSetter', 'stringToVariant', 'styledPrinterDrawBlock', 'systemGestalt',
+    'tabPanelValueGetter', 'tabPanelValueSetter', 'textConverterConvert', 'textEncodingBaseGetter',
+    'textEncodingFormatGetter', 'textEncodingInternetName', 'textEncodingVariantGetter', 'threadRun',
+    'timerModeSetter', 'timerPeriodSetter', 'variantToObject', 'variantToString', 'windowBackColorGetter',
+    'windowBackColorSetter', 'windowBackdropSetter', 'windowControl', 'windowControlCountGetter',
+    'windowFullScreenSetter', 'windowGraphicsGetter', 'windowGrowIconSetter', 'windowMenusVisibleSetter',
+    'windowPosGetter', 'windowPosSetter', 'windowTitleGetter', 'windowTitleSetter',
+})
+
+for _name in _STRUNTIME_SYMBOLS:
+    HANDLERS.setdefault(_name, _no_op)
+
+_MULTIMEDIA_SYMBOLS = frozenset({
+    'AddFilePreview', 'AddMediaSample', 'AddMovieResource', 'AddMovieSelection', 'AddTrackReference',
+    'AddUserData', 'AddUserDataText', 'AlignWindow', 'BeginFullScreen', 'BeginMediaEdits',
+    'CDSequenceDisposeDataSource', 'CDSequenceEnd', 'CDSequenceNewDataSource', 'CDSequenceSetSourceData',
+    'CDSequenceSetTimeBase', 'CloseMovieFile', 'CompSub', 'CompressPicture', 'CompressPictureFile',
+    'CompressSequenceBegin', 'CompressSequenceFrame', 'ConcatMatrix', 'ConvertFileToMovieFile',
+    'ConvertMovieToFile', 'CountUserDataType', 'CreateMovieFile', 'DecompressSequenceBegin',
+    'DecompressSequenceBeginS', 'DecompressSequenceFrame', 'DecompressSequenceFrameS',
+    'DecompressSequenceFrameWhen', 'DeleteMovieSegment', 'DeleteTrackSegment', 'DisposeCodecNameList',
+    'DisposeICMProgressUPP', 'DisposeMCActionFilterWithRefConUPP', 'DisposeMovie', 'DisposeMovieController',
+    'DisposeMovieProgressUPP', 'DisposeMovieTrack', 'DisposeTimeBase', 'DisposeUserData', 'EndFullScreen',
+    'EndMediaEdits', 'EnterMovies', 'ExitMovies', 'FCompressImage', 'FCompressPicture', 'FDecompressImage',
+    'FindCodec', 'FlattenMovie', 'FlattenMovieData', 'GetCodecInfo', 'GetCodecNameList',
+    'GetGraphicsImporterForDataRef', 'GetGraphicsImporterForFile', 'GetGraphicsImporterForFileWithFlags',
+    'GetImageDescriptionCTable', 'GetImageDescriptionExtension', 'GetMaxCompressionSize', 'GetMediaDataSize',
+    'GetMediaDuration', 'GetMediaHandler', 'GetMediaHandlerDescription', 'GetMediaSample',
+    'GetMediaSampleDescription', 'GetMediaTimeScale', 'GetMovieActive', 'GetMovieBox', 'GetMovieDataSize',
+    'GetMovieDuration', 'GetMovieGWorld', 'GetMovieIndTrack', 'GetMovieIndTrackType', 'GetMovieMatrix',
+    'GetMovieNaturalBoundsRect', 'GetMoviePict', 'GetMoviePosterPict', 'GetMoviePosterTime',
+    'GetMoviePreferredRate', 'GetMovieProgressProc', 'GetMovieRate', 'GetMovieTime', 'GetMovieTimeBase',
+    'GetMovieTimeScale', 'GetMovieTrackCount', 'GetMovieUserData', 'GetMoviesError', 'GetNextUserDataType',
+    'GetSoundDescriptionExtension', 'GetTrackDataSize', 'GetTrackDimensions', 'GetTrackDuration',
+    'GetTrackEnabled', 'GetTrackID', 'GetTrackLoadSettings', 'GetTrackMatrix', 'GetTrackMedia',
+    'GetTrackMovie', 'GetTrackNextInterestingTime', 'GetTrackOffset', 'GetTrackReference',
+    'GetTrackReferenceCount', 'GetTrackUserData', 'GetTrackVolume', 'GetUserData', 'GetUserDataItem',
+    'GetUserDataText', 'GoToBeginningOfMovie', 'GoToEndOfMovie', 'GraphicsExportDoExport',
+    'GraphicsExportGetCompressionQuality', 'GraphicsExportGetDefaultFileNameExtension',
+    'GraphicsExportGetDefaultFileTypeAndCreator', 'GraphicsExportGetOutputFileTypeAndCreator',
+    'GraphicsExportGetSettingsAsAtomContainer', 'GraphicsExportGetSettingsAsText',
+    'GraphicsExportGetTargetDataSize', 'GraphicsExportRequestSettings', 'GraphicsExportSetColorSyncProfile',
+    'GraphicsExportSetCompressionQuality', 'GraphicsExportSetInputGWorld', 'GraphicsExportSetInputPicture',
+    'GraphicsExportSetOutputFile', 'GraphicsExportSetOutputFileTypeAndCreator',
+    'GraphicsExportSetOutputHandle', 'GraphicsExportSetResolution',
+    'GraphicsExportSetSettingsFromAtomContainer', 'GraphicsExportSetTargetDataSize',
+    'GraphicsImportDoExportImageFileDialog', 'GraphicsImportDraw', 'GraphicsImportExportImageFile',
+    'GraphicsImportGetAsPicture', 'GraphicsImportGetBoundsRect', 'GraphicsImportGetColorSyncProfile',
+    'GraphicsImportGetDataOffsetAndSize', 'GraphicsImportGetDataReference', 'GraphicsImportGetDefaultMatrix',
+    'GraphicsImportGetExportImageTypeList', 'GraphicsImportGetImageCount',
+    'GraphicsImportGetImageDescription', 'GraphicsImportGetNaturalBounds', 'GraphicsImportReadData',
+    'GraphicsImportSetClip', 'GraphicsImportSetDataFile', 'GraphicsImportSetDataHandle',
+    'GraphicsImportSetDestRect', 'GraphicsImportSetGWorld', 'GraphicsImportSetGraphicsMode',
+    'GraphicsImportSetImageIndex', 'GraphicsImportSetMatrix', 'GraphicsImportSetProgressProc',
+    'GraphicsImportValidate', 'ImageCodecEffectConvertEffectSourceToFormat', 'InsertMediaIntoTrack',
+    'InsertMovieSegment', 'InsertTrackSegment', 'InvokeMovieProgressUPP', 'IsMovieDone', 'MCActivate',
+    'MCClick', 'MCDoAction', 'MCDraw', 'MCEnableEditing', 'MCGetClip', 'MCGetControllerBoundsRect',
+    'MCGetControllerInfo', 'MCGetControllerPort', 'MCGetCurrentTime', 'MCGetIndMovie', 'MCGetVisible',
+    'MCGetWindowRgn', 'MCIdle', 'MCIsPlayerEvent', 'MCMovieChanged', 'MCSetActionFilterWithRefCon',
+    'MCSetClip', 'MCSetControllerBoundsRect', 'MCSetControllerPort', 'MCSetVisible',
+    'MakeImageDescriptionForEffect', 'MakeImageDescriptionForPixMap', 'MakeThumbnailFromPicture',
+    'MakeThumbnailFromPixMap', 'MediaGetName', 'MediaGetSoundEqualizerBandLevels',
+    'MediaSetSoundEqualizerBands', 'MovieExportDoUserDialog', 'MovieExportGetCreatorType',
+    'MovieExportGetFileNameExtension', 'MovieExportGetSettingsAsAtomContainer', 'MovieExportSetProgressProc',
+    'MovieExportSetSettingsFromAtomContainer', 'MovieExportToFile', 'MovieExportValidate',
+    'MovieImportDataRef', 'MovieImportFile', 'MovieImportValidate', 'MoviesTask', 'NewICMProgressUPP',
+    'NewImageGWorld', 'NewMCActionFilterWithRefConUPP', 'NewMovie', 'NewMovieController',
+    'NewMovieFromDataRef', 'NewMovieFromFile', 'NewMovieProgressUPP', 'NewMovieRgnCoverUPP', 'NewMovieTrack',
+    'NewSGDataUPP', 'NewTimeBase', 'NewTrackMedia', 'NewUserData', 'NewUserDataFromHandle', 'OpenMovieFile',
+    'PrerollMovie', 'PreviewShowData', 'PutUserDataIntoHandle', 'QTCopyAtom', 'QTCopyAtomDataToHandle',
+    'QTCopyAtomDataToPtr', 'QTCountChildrenOfType', 'QTCreateStandardParameterDialog',
+    'QTDismissStandardParameterDialog', 'QTDisposeAtomContainer', 'QTDisposeTween', 'QTDoTween',
+    'QTFindChildByID', 'QTFindChildByIndex', 'QTGetAtomDataPtr', 'QTGetEffectsList',
+    'QTGetFileNameExtension', 'QTGetPixMapHandleRowBytes', 'QTGetPixelSize', 'QTInsertChild',
+    'QTIsStandardParameterDialogEvent', 'QTLockContainer', 'QTNewAtomContainer', 'QTNewGWorld', 'QTNewTween',
+    'QTRemoveAtom', 'QTSetAtomData', 'QTStandardParameterDialogDoAction', 'QTUnlockContainer',
+    'QTVRGetQTVRInstance', 'QTVRGetQTVRTrack', 'QTVRGetViewingLimits', 'QTVRSetAngularUnits',
+    'QTVRSetPanAngle', 'RectMatrix', 'RemoveUserData', 'RotateMatrix', 'SCCompressSequenceBegin',
+    'SCCompressSequenceEnd', 'SCCompressSequenceFrame', 'SCGetInfo', 'SCGetSettingsAsText',
+    'SCRequestImageSettings', 'SCRequestSequenceSettings', 'SCSetInfo', 'SCSetSettingsFromAtomContainer',
+    'SCSetTestImagePictHandle', 'SGDisposeChannel', 'SGGetAlignmentProc', 'SGGetChannelBounds',
+    'SGGetChannelSampleDescription', 'SGGetChannelSettings', 'SGGetChannelTimeScale', 'SGGetChannelUsage',
+    'SGGetPreferredPacketSize', 'SGGetSoundInputParameters', 'SGGetSoundInputRate', 'SGGetSrcVideoBounds',
+    'SGGetVideoCompressor', 'SGGetVideoCompressorType', 'SGGetVideoDigitizerComponent', 'SGGetVideoRect',
+    'SGGrabPict', 'SGIdle', 'SGInitialize', 'SGNewChannel', 'SGPause', 'SGPrepare', 'SGRelease',
+    'SGSetAdditionalSoundRates', 'SGSetChannelBounds', 'SGSetChannelPlayFlags', 'SGSetChannelRefCon',
+    'SGSetChannelSettings', 'SGSetChannelUsage', 'SGSetDataOutput', 'SGSetDataProc', 'SGSetDataRef',
+    'SGSetGWorld', 'SGSetPreferredPacketSize', 'SGSetSoundInputParameters', 'SGSetSoundInputRate',
+    'SGSetSoundRecordChunkSize', 'SGSetVideoCompressorType', 'SGSetVideoDigitizerComponent',
+    'SGSetVideoRect', 'SGSettingsDialog', 'SGStartPreview', 'SGStartRecord', 'SGStop', 'SGUpdate',
+    'ScaleMatrix', 'SetCSequencePreferredPacketSize', 'SetDSequenceFlags', 'SetDSequenceMatrix',
+    'SetIdentityMatrix', 'SetMediaInputMap', 'SetMediaTimeScale', 'SetMovieActive', 'SetMovieBox',
+    'SetMovieCoverProcs', 'SetMovieDefaultDataRef', 'SetMovieDisplayClipRgn', 'SetMovieGWorld',
+    'SetMovieMatrix', 'SetMoviePlayHints', 'SetMovieProgressProc', 'SetMovieRate', 'SetMovieSelection',
+    'SetMovieTime', 'SetMovieTimeScale', 'SetMovieTimeValue', 'SetMovieVolume', 'SetTimeBaseFlags',
+    'SetTimeBaseRate', 'SetTimeBaseValue', 'SetTrackEnabled', 'SetTrackLayer', 'SetTrackMatrix',
+    'SetTrackOffset', 'StartMovie', 'StopMovie', 'TextMediaAddTextSample', 'TrackTimeToMediaTime',
+    'TransformFixedPoints', 'TransformPoints', 'TransformRect', 'TranslateMatrix', 'UpdateMovie',
+    'UpdateMovieResource',
+})
+
+
+# ---------------------------------------------------------------------------
+for _name in _MULTIMEDIA_SYMBOLS:
+    HANDLERS.setdefault(_name, _no_op)
+
+# QuickTimeLib: bound last (highest-frequency deferred library).  The
+# common movie/controller/media routines already exist as no-ops from
+# Apple;Carbon;Multimedia; register the remaining 77 symbols and give
+# a few commonly-branched-on results sensible answers.
+# ---------------------------------------------------------------------------
+HANDLERS.update({
+    "EnterMovies": _no_op, "ExitMovies": _no_op,
+    "GetMoviesError": lambda t, c: 0, "ClearMoviesStickyError": _no_op,
+    "GetMovieDuration": lambda t, c: 0,
+    "GetMovieTimeScale": lambda t, c: 600,
+    "GetMovieTrackCount": lambda t, c: 0,
+    "NewMovieFromFile": lambda t, c: 0x1000,
+    "NewMovieFromHandle": lambda t, c: 0x1000,
+    "OpenMovieFile": lambda t, c: 1,
+    "CreateMovieFile": lambda t, c: 0x1000,
+    "NewMovieController": lambda t, c: 0x1000,
+})
+
+# ---------------------------------------------------------------------------
+# Open Transport bindings: endpoint management over host sockets.
+# Symbols not listed here fall through to _no_op via the
+# _QUICKTIME_SYMBOLS/_MULTIMEDIA_SYMBOLS setdefault loops, but the
+# ones below have real (dummy-network) implementations so networked
+# titles can open endpoints, connect, send and receive instead of
+# silently degrading.
+# ---------------------------------------------------------------------------
+def _ot_init(t, cpu):
+    return t.ot.init()
+
+
+def _ot_create_configuration(t, cpu):
+    return t.ot.create_configuration()
+
+
+def _ot_destroy_configuration(t, cpu):
+    return t.ot.destroy_configuration(_arg(cpu, 1))
+
+
+def _ot_set_attribute_value(t, cpu):
+    return t.ot.set_attribute_value(_arg(cpu, 1), _arg(cpu, 2),
+                                    _arg(cpu, 3), _arg(cpu, 4))
+
+
+def _ot_get_active_config_id(t, cpu):
+    return t.ot.get_active_config_id()
+
+
+def _ot_open_configurations_db(t, cpu):
+    return t.ot.open_configurations_db()
+
+
+def _ot_close_configurations_db(t, cpu):
+    return t.ot.close_configurations_db(_arg(cpu, 1))
+
+
+def _ot_open_endpoint(t, cpu):
+    # OTOpenEndpoint(InContext)(config, name, flags, context, outRef) -> OSStatus
+    name = _cstr(t, _arg(cpu, 2))
+    out = _arg(cpu, 5)
+    err = t.ot.open_endpoint(_arg(cpu, 1), name, _arg(cpu, 3), out)
+    return err
+
+
+def _ot_close_provider(t, cpu):
+    return t.ot.close_provider(_arg(cpu, 1))
+
+
+def _ot_bind(t, cpu):
+    addr = _ot_address(t, cpu, 2)
+    ep = _ot_endpoint(t, cpu)
+    if ep is None or addr is None:
+        return kOTBadReferenceErr
+    return t.ot.bind(ep.handle, addr, 16)
+
+
+def _ot_unbind(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.unbind(ep.handle)
+
+
+def _ot_connect(t, cpu):
+    addr = _ot_address(t, cpu, 2)
+    ep = _ot_endpoint(t, cpu)
+    if ep is None or addr is None:
+        return kOTBadReferenceErr
+    return t.ot.connect(ep.handle, addr, 16)
+
+
+def _ot_listen(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.listen(ep.handle)
+
+
+def _ot_accept(t, cpu):
+    # OTAccept(listenEndpoint, outNewEndpoint, address, ...) -> OSStatus
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    new_handle = t.ot._alloc_handle()  # placeholder; real accept happens on data
+    out = _arg(cpu, 2)
+    if out:
+        t.mem.w32(out, new_handle)
+    return kOTNoError
+
+
+def _ot_rcv_connect(t, cpu):
+    return kOTNoError
+
+
+def _ot_snd(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.send(ep.handle, _arg(cpu, 2), _arg(cpu, 3), _arg(cpu, 4))
+
+
+def _ot_rcv(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.receive(ep.handle, _arg(cpu, 2), _arg(cpu, 3), _arg(cpu, 4))
+
+
+def _ot_count_data_bytes(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.count_data_bytes(ep.handle)
+
+
+def _ot_snd_disconnect(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.snd_disconnect(ep.handle)
+
+
+def _ot_rcv_disconnect(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.rcv_disconnect(ep.handle)
+
+
+def _ot_snd_orderly_disconnect(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.snd_orderly_disconnect(ep.handle)
+
+
+def _ot_rcv_orderly_disconnect(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.rcv_orderly_disconnect(ep.handle)
+
+
+def _ot_install_notifier(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.install_notifier(ep.handle, _arg(cpu, 2), _arg(cpu, 3))
+
+
+def _ot_remove_notifier(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.remove_notifier(ep.handle, _arg(cpu, 2), _arg(cpu, 3))
+
+
+def _ot_set_asynchronous(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.set_asynchronous(ep.handle)
+
+
+def _ot_set_synchronous(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.set_synchronous(ep.handle)
+
+
+def _ot_set_blocking(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.set_blocking(ep.handle)
+
+
+def _ot_set_non_blocking(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.set_non_blocking(ep.handle)
+
+
+def _ot_use_sync_idle_events(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.use_sync_idle_events(ep.handle)
+
+
+def _ot_cancel_synchronous_calls(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.cancel_synchronous_calls(ep.handle)
+
+
+def _ot_look(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.look(ep.handle)
+
+
+def _ot_idle(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.idle(ep.handle)
+
+
+def _ot_get_endpoint_state(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.get_endpoint_state(ep.handle)
+
+
+def _ot_get_prot_address(t, cpu):
+    ep = _ot_endpoint(t, cpu)
+    if ep is None:
+        return kOTBadReferenceErr
+    return t.ot.get_prot_address(ep.handle, _arg(cpu, 2), _arg(cpu, 3))
+
+
+def _ot_option_management(t, cpu):
+    return kOTNoError
+
+
+def _ot_ack_sends(t, cpu):
+    return kOTNoError
+
+
+def _ot_dont_ack_sends(t, cpu):
+    return kOTNoError
+
+
+def _ot_is_acking_sends(t, cpu):
+    return 0
+
+
+def _ot_inet_string_to_address(t, cpu):
+    return t.ot.inet_string_to_address(_arg(cpu, 1), _arg(cpu, 2))
+
+
+def _ot_init_inet_address(t, cpu):
+    return t.ot.init_inet_address(_arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3))
+
+
+def _ot_inet_address_to_name(t, cpu):
+    return t.ot.inet_address_to_name(_arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3))
+
+
+def _ot_inet_get_interface_info(t, cpu):
+    return t.ot.inet_get_interface_info()
+
+
+def _ot_init_dns_address(t, cpu):
+    return t.ot.init_dns_address()
+
+
+def _ot_inet_string_to_host(t, cpu):
+    return t.ot.inet_string_to_host(_arg(cpu, 1), _arg(cpu, 2))
+
+
+def _ot_inet_get_secondary_addresses(t, cpu):
+    return t.ot.inet_get_secondary_addresses()
+
+
+def _ot_memzero(t, cpu):
+    t.ot.memzero(_arg(cpu, 1), _arg(cpu, 2))
+    return kOTNoError
+
+
+def _ot_memset(t, cpu):
+    t.ot.memset(_arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3))
+    return kOTNoError
+
+
+def _ot_memcpy(t, cpu):
+    t.ot.memcpy(_arg(cpu, 1), _arg(cpu, 2), _arg(cpu, 3))
+    return kOTNoError
+
+
+def _ot_strcopy(t, cpu):
+    t.ot.strcopy(_arg(cpu, 1), _arg(cpu, 2))
+    return kOTNoError
+
+
+def _ot_alloc_mem(t, cpu):
+    return t.ot.alloc_mem(_arg(cpu, 1))
+
+
+def _ot_free_mem(t, cpu):
+    t.ot.free_mem(_arg(cpu, 1))
+    return kOTNoError
+
+
+def _ot_enter_interrupt(t, cpu):
+    t.ot.enter_interrupt()
+    return kOTNoError
+
+
+def _ot_leave_interrupt(t, cpu):
+    t.ot.leave_interrupt()
+    return kOTNoError
+
+
+def _ot_get_user_port_name(t, cpu):
+    return t.ot.get_user_port_name_from_portref(_arg(cpu, 1), _arg(cpu, 2))
+
+
+def _ot_tcp_change_configuration(t, cpu):
+    return t.ot.tcp_change_configuration(_arg(cpu, 1), _arg(cpu, 2))
+
+
+def _ot_noop(t, cpu):
+    return kOTNoError
+
+
+HANDLERS.update({
+    # OTClientLib / Apple;Carbon;Networking endpoint core
+    "OTInitOpenTransportPriv": _ot_init,
+    "OTCreateConfiguration": _ot_create_configuration,
+    "OTDestroyConfiguration": _ot_destroy_configuration,
+    "OTSetAttributeValue": _ot_set_attribute_value,
+    "OTGetActiveConfigID": _ot_get_active_config_id,
+    "OTOpenConfigurationsDB": _ot_open_configurations_db,
+    "OTCloseConfigurationsDB": _ot_close_configurations_db,
+    "OTOpenEndpointPriv": _ot_open_endpoint,
+    "OTOpenEndpointInContext": _ot_open_endpoint,
+    "OTCloseProvider": _ot_close_provider,
+    "OTCloseProviderPriv": _ot_close_provider,
+    "OTBind": _ot_bind,
+    "OTUnbind": _ot_unbind,
+    "OTConnect": _ot_connect,
+    "OTListen": _ot_listen,
+    "OTAccept": _ot_accept,
+    "OTRcvConnect": _ot_rcv_connect,
+    "OTSnd": _ot_snd,
+    "OTRcv": _ot_rcv,
+    "OTCountDataBytes": _ot_count_data_bytes,
+    "OTSndDisconnect": _ot_snd_disconnect,
+    "OTRcvDisconnect": _ot_rcv_disconnect,
+    "OTSndOrderlyDisconnect": _ot_snd_orderly_disconnect,
+    "OTRcvOrderlyDisconnect": _ot_rcv_orderly_disconnect,
+    "OTInstallNotifier": _ot_install_notifier,
+    "OTRemoveNotifier": _ot_remove_notifier,
+    "OTSetAsynchronous": _ot_set_asynchronous,
+    "OTSetSynchronous": _ot_set_synchronous,
+    "OTSetBlocking": _ot_set_blocking,
+    "OTSetNonBlocking": _ot_set_non_blocking,
+    "OTUseSyncIdleEvents": _ot_use_sync_idle_events,
+    "OTCancelSynchronousCalls": _ot_cancel_synchronous_calls,
+    "OTLook": _ot_look,
+    "OTIdle": _ot_idle,
+    "OTGetEndpointState": _ot_get_endpoint_state,
+    "OTGetProtAddress": _ot_get_prot_address,
+    "OTOptionManagement": _ot_option_management,
+    "OTAckSends": _ot_ack_sends,
+    "OTDontAckSends": _ot_dont_ack_sends,
+    "OTIsAckingSends": _ot_is_acking_sends,
+    "OTAsyncOpenEndpointPriv": _ot_noop,
+    "OTOpenMapperPriv": _ot_noop,
+    # OTClientUtilLib init/exit/memory
+    "InitOpenTransportPriv": _ot_init,
+    "OTExitPatchPriv": _ot_noop,
+    "CloseOpenTransportPriv": _ot_noop,
+    "OTFreeMem": _ot_free_mem,
+    "OTAllocMemPriv": _ot_alloc_mem,
+    "OTGetIndexedPort": _ot_get_user_port_name,
+    # OTInetClientLib address resolution
+    "OTInetStringToAddress": _ot_inet_string_to_address,
+    "OTInitInetAddress": _ot_init_inet_address,
+    "OTOpenInternetServicesPriv": _ot_noop,
+    "OTInetAddressToName": _ot_inet_address_to_name,
+    "OTInetGetInterfaceInfo": _ot_inet_get_interface_info,
+    "OTInitDNSAddress": _ot_init_dns_address,
+    "OTAsyncOpenInternetServicesPriv": _ot_noop,
+    # OTUtilityLib memory/interrupt
+    "OTMemzero": _ot_memzero,
+    "OTEnterInterrupt": _ot_enter_interrupt,
+    "OTLeaveInterrupt": _ot_leave_interrupt,
+    "OTStrCopy": _ot_strcopy,
+    "OTGetDeviceTypeFromPortRef": _ot_noop,
+    "OTMemcpy": _ot_memcpy,
+    # OTConfigLib config DB / MacTCP emulation
+    "TCPChangeConfiguration": _ot_tcp_change_configuration,
+    "OTGetUserPortNameFromPortRef": _ot_get_user_port_name,
+    # Apple;Carbon;Networking aliases (same routines, different library)
+    "InitOpenTransportInContext": _ot_init,
+    "CloseOpenTransportInContext": _ot_noop,
+    "OTCloseProvider": _ot_close_provider,
+    "OTMemset": _ot_memset,
+    "OTInetStringToHost": _ot_inet_string_to_host,
+    "OTInetGetSecondaryAddresses": _ot_inet_get_secondary_addresses,
+    "NewOTNotifyUPP": _ot_noop,
+    "DisposeOTNotifyUPP": _ot_noop,
+    "OTAllocMemInContext": _ot_alloc_mem,
+    "OTAtomicAdd32": _ot_noop,
+    "OTScheduleTimerTask": _ot_noop,
+    "OTFree": _ot_free_mem,
+    "OTCloneConfiguration": _ot_noop,
+    "OTIoctl": _ot_noop,
+    "OTCompareAndSwap8": _ot_noop,
+    "OTRcvUDErr": _ot_noop,
+    "OTIsBlocking": _ot_noop,
+    "OTAtomicSetBit": _ot_noop,
+    "OTAtomicClearBit": _ot_noop,
+    "OTAtomicTestBit": _ot_noop,
+    "OTCreateTimerTaskInContext": _ot_noop,
+    "OTCreateDeferredTaskInContext": _ot_noop,
+    "OTDestroyConfiguration": _ot_destroy_configuration,
+    "OTDestroyDeferredTask": _ot_noop,
+    "OTDestroyTimerTask": _ot_noop,
+    "OTCancelTimerTask": _ot_noop,
+    "DisposeOTProcessUPP": _ot_noop,
+    "NewOTProcessUPP": _ot_noop,
+    "OTAllocInContext": _ot_alloc_mem,
+    "OTOpenInternetServicesInContext": _ot_noop,
+    "OTSndUData": _ot_noop,
+    "OTRcvUData": _ot_noop,
+    "OTAsyncOpenInternetServicesInContext": _ot_noop,
+    "OTLeaveNotifier": _ot_noop,
+    "OTEnterNotifier": _ot_noop,
+    "OTLIFODequeue": _ot_noop,
+    "OTAsyncOpenEndpointInContext": _ot_noop,
+    "OTLIFOEnqueue": _ot_noop,
+    "OTLIFOStealList": _ot_noop,
+    "OTScheduleDeferredTask": _ot_noop,
+})
+
+
+
+_QUICKTIME_SYMBOLS = frozenset({
+    'DisposeMovie', 'CloseMovieFile', 'NewMovieFromFile', 'OpenMovieFile', 'GetMovieDuration',
+    'GetMoviesError', 'MCDoAction', 'GetMovieTimeScale', 'EnterMovies', 'GetMovieTimeBase',
+    'UpdateMovieResource', 'CreateMovieFile', 'AddMovieResource', 'GetTrackMedia',
+    'GetMediaHandlerDescription', 'GetMovieTrackCount', 'GetMovieIndTrack', 'MoviesTask', 'GetTrackEnabled',
+    'SetTrackEnabled', 'GetMovieBox', 'StartMovie', 'ExitMovies', 'CDSequenceEnd', 'SetMovieBox',
+    'NewMovieController', 'DisposeMovieController', 'GetMoviePict', 'GetMaxCompressionSize', 'NewMovieTrack',
+    'NewTrackMedia', 'GetMediaDuration', 'BeginMediaEdits', 'EndMediaEdits', 'AddMediaSample',
+    'InsertMediaIntoTrack', 'GetTrackMovie', 'SCRequestSequenceSettings', 'SCGetInfo', 'SCSetInfo',
+    'GetTrackNextInterestingTime', 'GetTrackDuration', 'GetTrackOffset', 'GetMediaTimeScale',
+    'SCCompressSequenceBegin', 'SCCompressSequenceFrame', 'SCCompressSequenceEnd', 'SetMovieGWorld',
+    'SetMovieTimeScale', 'GetUserData', 'GetMovieUserData', 'IsMovieDone', 'PrerollMovie', 'GetMovieTime',
+    'SetMovieRate', 'SetMovieVolume', 'GetTrackID', 'GetTrackDataSize', 'DecompressSequenceBeginS',
+    'NewTimeBase', 'SetTimeBaseValue', 'DecompressSequenceFrameWhen', 'QTDisposeAtomContainer',
+    'SetTimeBaseRate', 'QTNewAtomContainer', 'CDSequenceSetTimeBase', 'CDSequenceNewDataSource',
+    'CDSequenceSetSourceData', 'MakeImageDescriptionForPixMap', 'QTInsertChild', 'GetMovieRate',
+    'SetMovieActive', 'StopMovie', 'GoToBeginningOfMovie', 'CountUserDataType', 'SCRequestImageSettings',
+    'CompressSequenceBegin', 'CompressSequenceFrame', 'MCDraw', 'MCIdle', 'MCSetControllerPort',
+    'MCSetVisible', 'MCGetIndMovie', 'GetTrackDimensions', 'GraphicsExportSetInputPicture',
+    'GetMoviePosterPict', 'MCGetCurrentTime', 'GraphicsExportGetCompressionQuality',
+    'GraphicsExportSetTargetDataSize', 'GraphicsExportSetOutputFileTypeAndCreator', 'AddUserDataText',
+    'GraphicsExportGetTargetDataSize', 'GraphicsExportSetInputGWorld', 'GraphicsExportRequestSettings',
+    'GetMovieDataSize', 'AddUserData', 'QTCopyAtom', 'GraphicsExportDoExport',
+    'GraphicsExportGetDefaultFileNameExtension', 'GraphicsExportGetOutputFileTypeAndCreator',
+    'RemoveUserData', 'GraphicsExportSetOutputFile', 'SetMediaTimeScale', 'SetTrackOffset',
+    'GraphicsExportSetCompressionQuality', 'GetUserDataText', 'LoadMovieIntoRam', 'UpdateMovie',
+    'MCActivate', 'MCSetActionFilterWithRefCon', 'MCMovieChanged', 'SetMovieTime', 'MCClick',
+    'GetMovieVolume', 'GetMoviePosterTime', 'MCSetMovie', 'MCSetClip', 'ConvertTimeScale',
+    'MCSetControllerAttached', 'SetMoviePreferredRate', 'MCPositionController', 'GetMovieActive',
+    'GetMoviePreferredRate', 'MCGetVisible', 'ClearMoviesStickyError', 'GoToEndOfMovie',
+    'PutMovieIntoHandle', 'SetMovieActiveSegment', 'GetMovieActiveSegment', 'NewMovieFromHandle',
+    'HasMovieChanged', 'SetIdentityMatrix', 'SetMovieTimeValue', 'GetMediaSample', 'TrackTimeToMediaTime',
+    'DecompressImage', 'StandardGetFilePreview', 'SetImageDescriptionCTable', 'TransformRect',
+    'MCSetControllerBoundsRect', 'GetMediaHandler', 'MCGetControllerBoundsRect', 'ConvertFileToMovieFile',
+    'CompressImage', 'GetMovieNextInterestingTime', 'DisposeCallBack', 'CallMeWhen', 'NewCallBack',
+    'NewMovieFromScrap', 'PutMovieOnScrap', 'SetTimeBaseFlags', 'SetMovieMatrix', 'MCIsPlayerEvent',
+    'GetMovieColorTable', 'NewMovieFromDataFork', 'FDecompressImage', 'GetImageDescriptionCTable',
+    'MakeThumbnailFromPixMap', 'GetCompressedPixMapInfo', 'DecompressSequenceBegin',
+    'DecompressSequenceFrame', 'RectMatrix', 'MediaHasCharacteristic', 'GetMovieGWorld',
+    'GetTrackDisplayBoundsRgn', 'DeleteMovieFile', 'GetMovieIndTrackType', 'GetTrackUserData',
+    'DisposeCodecNameList', 'CompressPicture', 'MCGetControllerPort', 'GetCodecNameList', 'GetCodecInfo',
+    'DrawTrimmedPicture', 'SetCompressedPixMapInfo', 'StdPix', 'CustomGetFilePreview', 'AddFilePreview',
+    'SetDSequenceMatrix', 'SetDSequenceAccuracy', 'GetMatrixType', 'TranslateMatrix', 'InverseMatrix',
+    'MediaSetHandlerCapabilities', 'SetMovieDisplayClipRgn', 'GetMovieDisplayBoundsRgn', 'GetMovieMatrix',
+    'GetMovieTrack', 'GetMediaTrack', 'GetMediaSampleDescriptionCount', 'GetMediaSampleReference',
+    'GetUserDataItem', 'SetMovieProgressProc', 'GetMovieSelection', 'SCSetTestImagePixMap',
+    'MovieExportSetSampleDescription', 'GetMediaSampleDescription', 'MovieExportToHandle',
+    'SetDSequenceMask', 'GetMoviePreviewMode', 'GetMovieDisplayClipRgn', 'SetMoviePreviewTime',
+    'SetMoviePosterTime', 'FlattenMovie', 'GetMovieSegmentDisplayBoundsRgn', 'SetMoviePlayHints',
+    'MCSetActionFilter', 'MCGetWindowRgn', 'DisposeTrackMedia', 'MovieImportDoUserDialog',
+    'SetSequenceProgressProc', 'AlignWindow', 'MCEnableEditing', 'DragAlignedGrayRgn', 'ScaleMovieSegment',
+    'AddTextSample', 'EndFullScreen', 'BeginFullScreen', 'GetMediaSampleCount', 'CancelCallBack',
+    'MakeImageDescriptionForEffect', 'SetMovieColorTable', 'GetMoviePreferredVolume',
+    'MCGetControllerBoundsRgn', 'PtInTrack', 'GetSoundMediaBalance', 'GetTrackLayer', 'GetTrackVolume',
+    'SetMovieDrawingCompleteProc', 'MCGetClip', 'MCGetControllerInfo', 'MCIsControllerAttached',
+    'GetTrackMovieBoundsRgn', 'SetSoundMediaBalance', 'NANewNoteChannel', 'NAPlayNote',
+    'NADisposeNoteChannel', 'FCompressImage', 'FCompressPictureFile', 'ConvertMovieToFile',
+    'GraphicsImportSaveAsPicture', 'GraphicsImportGetNaturalBounds', 'GraphicsImportSetClip',
+    'GraphicsImportDraw', 'GraphicsImportSetBoundsRect', 'GraphicsImportSetGWorld',
+    'GetGraphicsImporterForFile', 'MediaGetName',
+})
+for _name in _QUICKTIME_SYMBOLS:
+    HANDLERS.setdefault(_name, _no_op)
 
 
 def _trace_enabled() -> bool:
