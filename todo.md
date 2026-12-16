@@ -391,9 +391,15 @@ Robustness improvements identified by comparing macrt with ROMAW
   asked by BBEdit 4.0 and Lite 4.6 (MacAddict 004/041), BBEdit 6.x
   (MacAddict 053/075), GraphicConverter 4.x PPC, QuickTime 4.x,
   Outlook Express 5, Mailsmith 1.5.1, and many more; BBEdit 4.0
-  (`1996.FQ3 Apple Technical Coordinator Toolkit`) fails with system
-  error 12 (`_Unimplemented`) on some runs and runs on others — a
-  timing-dependent path worth pinning down.
+  (`1996.FQ3 Apple Technical Coordinator Toolkit`) previously failed with
+  system error 12 (`_Unimplemented`) because PBDTGetPath (0xA060/$20) and
+  PBDTGetAPPL (0xA260/$27) were unimplemented and trap word 0xA260 wasn't
+  registered as FSDispatch. All three are now bound — PBDTGetPath returns
+  the directory's HFS path, PBDT* selectors are no-ops returning noErr, and
+  0xA260 shares the 0xA060 FSDispatch handler. BBEdit 4.0 runs
+  successfully for short sessions; on longer runs (~10s+) it still calls
+  _Unimplemented ($A89F) directly, a separate timing-dependent path worth
+  further investigation.
 - [x] **Networking translation layer: MacTCP, Open Transport, LocalTalk
   and DDP over host serial and Ethernet.** Done: `macrt/opentransport.py`
   implements Open Transport endpoint management over host sockets (a
