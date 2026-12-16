@@ -578,7 +578,9 @@ def dispatch(t, word: int, pc: int) -> None:
     key = trap_key(word)
     handler = RAW.get(key)
     if handler is not None:
-        handler(t, word)
+        result = handler(t, word)
+        if result is not None:
+            t.cpu.set_d(0, result & 0xFFFFFFFF)
         return
     sig = BY_TRAP.get(key)
     if sig is None:

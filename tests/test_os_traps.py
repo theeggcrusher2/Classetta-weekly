@@ -149,7 +149,8 @@ def test_the_trap_table(g):
     g.system_error = lambda error_id, detail="": errors.append(error_id)
     g.run(struct.pack(">H", os_.QD32TRAP))
     g.run(struct.pack(">H", os_.UNIMPLEMENTED))
-    assert errors == [12, 12]
+    assert errors == []          # both traps return -1, no system error
+    assert g.cpu.d(0) == 0xFFFFFFFF   # _Unimplemented returns minus one
 
 
 def test_gestalt_selectors_of_a_programs_own(g):

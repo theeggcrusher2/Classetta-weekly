@@ -575,7 +575,10 @@ def SetTrapAddress(t, addr, num, new, toolbox):
 
 @raw(UNIMPLEMENTED)
 def _unimplemented(t, word):
-    t.system_error(12, "the application called _Unimplemented")
+    """_Unimplemented ($A89F): returns -1 (0xFFFFFFFF), matching the PPC
+    MinusOne handler.  Apps call it as part of error handling and expect
+    an error code back, not a fatal system error."""
+    return 0xFFFFFFFF
 
 
 @raw(QD32TRAP)
