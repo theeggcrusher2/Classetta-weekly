@@ -408,6 +408,23 @@ Robustness improvements identified by comparing macrt with ROMAW
   and other networked titles from MacAddict 041-089 and the Apple
   Site-Licensed discs.
 
+- [ ] **Bind the remaining high-frequency PPC shared libraries.** Library
+  frequency across 80 surveyed images (MacAddict, Apple Site-Licensed,
+  Info-Mac, BMUG, MacWorld, MacFormat), by import sites: `CarbonLib`
+  (2055, partially bound), `InterfaceLib` (922, heavily bound), `MathLib`
+  (299), `StdCLib` (202), `Apple;Carbon;Networking` (147, see networking
+  task), `STRuntime` (138), `ContextualMenu` (130), `AppleScriptLib`
+  (103), the OT* families (~330 total, see networking task),
+  `ObjectSupportLib` (65), `SoundLib` (60, partial), `DragLib` (51,
+  partial), `ICAp;InternetConfigLib` (51), `Apple;Carbon;Multimedia`
+  (48), `AppearanceLib` (37, bound), `SpeechLib` (35), `ThreadsLib`
+  (32, no-op stubs), `NavigationLib` (25), `WindowsLib` (12),
+  `Translation` (11), `DisplayLib` (10), `MenusLib` (10), `ControlsLib`
+  (9), `URLAccessLib` (8), `IconServicesLib` (6). Most apps run today
+  because unbound imports return 0 (noErr) and apps take fallback paths;
+  real implementations unlock more behaviour. Bind in frequency order;
+  QuickTimeLib (165) **last**.
+
 ## Future features (recorded, not tasks)
 
 - ROMAW JIT/AOT compilation, PowerPC/Mixed Mode/Carbon support,
