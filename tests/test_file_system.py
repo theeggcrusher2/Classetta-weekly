@@ -42,6 +42,64 @@ def floppy(name):
     return load_volume(v.write(800 * 1024, desktopdb=False, bootable=False))
 
 
+def test_on_disk_catalog_ids_are_kept_and_fresh_ones_skip_them(qapp):
+    """HAND-Off II's installer compares its own cnid against a baked-in
+    $2231: renumbering a volume's files on load broke it.  The ids the
+    disk handed out survive, and fresh ids start past them."""
+    v = machfs.Volume()
+    v.name = "Disk"
+    f = machfs.File()
+    f.data = b"hello"
+    v["ReadMe"] = f
+    folder = machfs.Folder()
+    g = machfs.File()
+    g.data = b"x"
+    folder["Inner"] = g
+    v["Folder"] = folder
+    vol = load_volume(v.write(800 * 1024, desktopdb=False, bootable=False))
+    s = System()
+    tv = s.files.mount("Disk", fm.ImageStore(vol))
+    by_name = {n.name: n for n in tv.catalog()}
+    assert (by_name["ReadMe"].cnid, by_name["Folder"].cnid,
+            by_name["Inner"].cnid) == (16, 17, 18)
+    assert tv.next_cnid == 19
+    assert s.files.make_file(tv.root, "New").cnid == 19
+
+
+def test_an_hfs_plus_files_baked_in_catalog_id_survives(qapp):
+    from builders import HFSPlusFile, hfs_plus_image
+
+    img = hfs_plus_image("Disk", [HFSPlusFile(0x2231, 2, "Installer", data=b"x")])
+    s = System()
+    tv = s.files.mount("Disk", fm.ImageStore(load_volume(img)))
+    by_name = {n.name: n for n in tv.catalog()}
+    assert by_name["Installer"].cnid == 0x2231
+    assert s.files.make_file(tv.root, "New").cnid == 0x2232
+
+
+def test_the_boot_image_named_as_a_disk_is_one_volume_not_two(qapp, tmp_path):
+    """--dump-volume serialises the boot mount: the same image mounted
+    again as a disk must be that mount, or writes made through the app's
+    mount are dumped away (CourseBuilderPatcher's patch was)."""
+    from macrt.dump_volume import write_volume
+
+    v = machfs.Volume()
+    v.name = "Seed"
+    f = machfs.File()
+    f.data = b"pristine"
+    v["App"] = f
+    img = tmp_path / "seed.dsk"
+    img.write_bytes(v.write(800 * 1024, desktopdb=False, bootable=False))
+    s = System(boot_image=str(img))
+    tv = s.files.mount_folder(VolumeFolder(load_volume(str(img))))
+    assert tv is s.files.boot
+    assert len(s.files.volumes) == 1
+    tv.root.child("App").fork(False)[:] = b"PATCHED!"
+    out = tmp_path / "dump.dsk"
+    write_volume(s.files.boot, out)
+    assert load_volume(str(out))["App"].data == b"PATCHED!"
+
+
 def on_host(root):
     s = System()
     return s, FileManager(s.files, None, s.files.dir_for(HostFolder(root)))
@@ -184,6 +242,27 @@ def test_the_search_path_passes_over_a_system_folder_that_isnt_there(qapp):
     refused(fm.fnfErr, files.lookup_file, 0, 0, "System", True)
 
 
+def test_the_finder_beside_a_real_system_file_is_in_the_system_folder(qapp):
+    """As on the disk the System file came from, so that a program finds it
+    by name from its own folder: FinderColors reads and changes the colours
+    of the Finder's Color menu in it."""
+    v = machfs.Volume()
+    v.name = "Disk"
+    v["System Folder"] = machfs.Folder()
+    system, finder = machfs.File(), machfs.File()
+    system.type, system.creator, system.rsrc = b"ZSYS", b"MACS", FORK
+    finder.type, finder.creator, finder.rsrc = b"FNDR", b"MACS", FORK
+    v["System Folder"]["System"] = system
+    v["System Folder"]["Finder"] = finder
+    real = macfile.system_on(load_volume(v.write(800 * 1024, desktopdb=False, bootable=False)))
+    s = System(system_file=real)
+    files = FileManager(s.files, None, s.files.dir_for(MemoryFolder([MacFile("Doc", b"doc")])))
+    node = files.lookup_file(0, 0, "Finder", search=True)
+    assert node.parent is s.files.system_folder and node.type == b"FNDR"
+    _, _, files = in_memory(MacFile("Doc", b"doc"))     # macrt's own System has none
+    refused(fm.fnfErr, files.lookup_file, 0, 0, "Finder", True)
+
+
 def test_an_unmounted_volume_is_no_default(qapp):
     """Nor does unmounting it mind a program having taken its VCB out of
     the queue itself."""
@@ -268,6 +347,26 @@ def test_the_forms_a_host_file_is_in(qapp, tmp_path):
     assert load_file(tmp_path / "._Alone").rsrc == FORK
 
 
+def test_a_host_folder_named_as_a_volume_already_mounted(qapp, tmp_path):
+    """Its volume has a number after the name, so a full pathname of its
+    own finds it, and one of the other volume's finds that; names are
+    told apart as far as the 27 characters a VCB holds of them."""
+    s = System()
+    fs = s.files
+    disk = fs.mount_folder(VolumeFolder(floppy("Shared")))
+    for name in ("Shared", "L" * 27, "L" * 28):
+        (tmp_path / name).mkdir()
+    (tmp_path / "Shared" / "Good").write_bytes(b"good")
+    files = FileManager(fs, None, fs.dir_for(HostFolder(tmp_path / "Shared")))
+    host = fs.mount_folder(HostFolder(tmp_path / "Shared"))
+    assert (disk.name, host.name) == ("Shared", "Shared 2")
+    assert files.lookup(0, 0, "Shared 2:Good").volume is host
+    assert files.lookup(0, 0, "Shared:File").volume is disk
+    assert fs.mount_folder(HostFolder(tmp_path / "Shared")) is host
+    assert fs.mount_folder(HostFolder(tmp_path / ("L" * 27))).name == "L" * 27
+    assert fs.mount_folder(HostFolder(tmp_path / ("L" * 28))).name == "L" * 25 + " 2"
+
+
 def test_host_folders(qapp, tmp_path, monkeypatch):
     """Junk the Mac doesn't see is cleared out of a folder deleted, but a
     file it doesn't know of stops it; a folder gone from the host since it
@@ -347,3 +446,22 @@ def test_host_files_written_in_place_and_compared(tmp_path):
     made = vol.crdate
     vol.store.mount(vol)                                # its folder isn't there to date it
     assert vol.crdate == made and not vol.root.scanned
+
+
+def test_the_memory_guard_counts_a_reloaded_volume_once(monkeypatch):
+    """Loading the same image again replaces its entry; an eviction
+    keeps the byte total honest, and the least recently loaded goes."""
+    from collections import OrderedDict
+    monkeypatch.setattr(macfile, "_VOLUME_CACHE", OrderedDict())
+    monkeypatch.setattr(macfile, "_VOLUME_BYTES", 0)
+    monkeypatch.setattr(macfile, "MEMORY_GUARD", 100)
+    macfile._cache_volume("a.img", 60)
+    macfile._cache_volume("a.img", 60)                  # again: still 60, now most recent
+    assert macfile._VOLUME_BYTES == 60
+    macfile._cache_volume("b.img", 60)                  # past the guard: a.img is evicted
+    assert list(macfile._VOLUME_CACHE) == ["b.img"]
+    assert macfile._VOLUME_BYTES == 60
+    macfile._evict_volume("b.img")
+    assert macfile._VOLUME_BYTES == 0 and not macfile._VOLUME_CACHE
+    macfile._evict_volume("b.img")                      # already gone: no-op
+    assert macfile._VOLUME_BYTES == 0
