@@ -137,14 +137,23 @@ class Clock:
     host's doesn't count at all."""
 
     def __init__(self):
+        # Times are seconds since this clock was made, not since the host
+        # booted: counted time is built up a cycle at a time (~1e-7 s), and
+        # at a booted host's ~1e7 s a float's last bit is worth more than
+        # a cycle, so the sum would round away.
+        self._epoch = time.monotonic()
         self._ahead = 0.0               # of the host's time
         self._paced = -IDLE * 2         # the host's time at the last byte read
         self.counted: float | None = None   # the time, while it's counting
 
+    def _host(self) -> float:
+        """The host's time on this clock: seconds since it was made."""
+        return time.monotonic() - self._epoch
+
     def now(self) -> float:
         if self.counted is not None:
             return self.counted
-        host = time.monotonic()
+        host = self._host()
         return (self._paced if host - self._paced <= IDLE else host) + self._ahead
 
     def wait(self, until: float) -> None:
@@ -162,7 +171,7 @@ class Clock:
             return
         until = self.now() + seconds
         time.sleep(max(0.0, seconds))
-        self._paced = time.monotonic()
+        self._paced = self._host()
         self._ahead = until - self._paced
 
     @contextmanager
@@ -174,11 +183,11 @@ class Clock:
         if self.counted is not None:
             yield
             return
-        start = time.monotonic()
+        start = self._host()
         try:
             yield
         finally:
-            gone = time.monotonic() - start
+            gone = self._host() - start
             if start - self._paced <= IDLE:
                 self._paced += gone
             self._ahead -= gone
@@ -188,7 +197,7 @@ class Clock:
         time since then, if it was no more than IDLE ago, doesn't count."""
         if self.counted is not None:
             return
-        host = time.monotonic()
+        host = self._host()
         if host - self._paced <= IDLE:
             self._ahead -= host - self._paced
         self._paced = host
@@ -205,7 +214,7 @@ class Clock:
         try:
             yield
         finally:
-            host = time.monotonic()
+            host = self._host()
             self._paced, self._ahead = host, self.counted - host
             self.counted = None
 
@@ -345,19 +354,20 @@ class VIA:
         return (count - gone) & 0xFFFF
 
     # -- on the bus ----------------------------------------------------------
-    def map(self, uc) -> None:
+    def map(self, uc, lo: int = MAP_START, hi: int = MAP_END) -> None:
         """Map the VIA's pages into the processor's address space."""
-        uc.mmio_map(MAP_START, MAP_END - MAP_START, self._bus_read, None, self._bus_write, None)
+        self.map_lo = lo
+        uc.mmio_map(lo, hi - lo, self._bus_read, None, self._bus_write, None)
 
     def _bus_read(self, uc, offset: int, size: int, _data) -> int:
         value = 0
         for n in range(size):
-            value = value << 8 | self._byte(MAP_START + offset + n)
+            value = value << 8 | self._byte(self.map_lo + offset + n)
         return value
 
     def _bus_write(self, uc, offset: int, size: int, value: int, _data) -> None:
         for n in range(size):
-            addr = MAP_START + offset + n
+            addr = self.map_lo + offset + n
             if not addr & 1:
                 self.write(addr >> 9 & 15, value >> 8 * (size - 1 - n))
 
@@ -734,19 +744,20 @@ class IWM:
         elif not on & 1 << CA2_ON:
             self.drive.step()
 
-    def map(self, uc) -> None:
-        uc.mmio_map(IWM_START, IWM_END - IWM_START, self._bus_read, None, self._bus_write, None)
+    def map(self, uc, lo: int = IWM_START, hi: int = IWM_END) -> None:
+        self.map_lo = lo
+        uc.mmio_map(lo, hi - lo, self._bus_read, None, self._bus_write, None)
 
     def _bus_read(self, uc, offset: int, size: int, _data) -> int:
         value = 0
         for n in range(size):
-            addr = IWM_START + offset + n
+            addr = self.map_lo + offset + n
             value = value << 8 | (self.read(addr >> 9 & 15) if addr & 1 else 0xFF)
         return value
 
     def _bus_write(self, uc, offset: int, size: int, value: int, _data) -> None:
         for n in range(size):
-            addr = IWM_START + offset + n
+            addr = self.map_lo + offset + n
             if addr & 1:
                 self.write(addr >> 9 & 15, value >> 8 * (size - 1 - n) & 0xFF)
 

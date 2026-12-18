@@ -6,18 +6,100 @@ let the other applications run while they wait.
 
 from __future__ import annotations
 
-from ..memory import ADDRESS_MASK
+import logging
+
+from ..resfork import COMPRESSED_TAG
 from ..toolbox import constants as k
 from ..toolbox import lowmem
 from ..toolbox.events import MODIFIER_KEYS, tick_count, to_next_tick
+from ..toolbox.memmgr import LOCKED, RESOURCE
 from ..toolbox.windows import WindowRecord
 from ..ui import keymap
-from . import glue_desk, glue_os, glue_sony
+from . import decompressors, glue_desk, glue_os, glue_sony
 from .cpu import SETTLE
 from .dispatch import trap
 from .glue_common import _port
 from .glue_quickdraw import _rgn
 from .glue_windows import window_pictures
+
+log = logging.getLogger(__name__)
+
+# The number keys' key codes (ui.keymap), Command-Shift-number being
+# captured for the 'FKEY' of that number in the System file (TN OS 01).
+FKEY_DIGITS = {0x12: 1, 0x13: 2, 0x14: 3, 0x15: 4, 0x17: 5, 0x16: 6,
+               0x1A: 7, 0x1C: 8, 0x19: 9, 0x1D: 0}
+
+
+def _fkey_digit(ev) -> int | None:
+    """The 'FKEY' number of a Command-Shift-number keyDown, else None:
+    the modifiers by the event's, the number by its key code, as
+    GetNextEvent tells them apart from the shifted character."""
+    if ev.what != k.keyDown or ev.modifiers & (k.cmdKey | k.shiftKey) != k.cmdKey | k.shiftKey:
+        return None
+    return FKEY_DIGITS.get(ev.message >> 8 & 0x7F)
+
+
+def _run_fkey(t, digit: int) -> bool:
+    """Call the System file's 'FKEY' digit, a routine with no parameters,
+    in this application's world, as GetNextEvent calls it.  False when
+    the System file has none: the keyDown stands then, as on a Mac.
+    Command-Shift-1 and -2 are the OS's own instead (TN OS 01): they
+    eject the floppy in drives 1 and 2 and are captured either way."""
+    if digit in (1, 2):
+        vol = t.system.files.in_drive(digit)
+        if vol is not None and vol.floppy:
+            glue_sony.eject(t, vol)
+        return True
+    if t.system.sys_map.find(b"FKEY", digit) is None:
+        return False
+    from .runtime import SystemError68k
+    data = t.system.resources.peek("FKEY", digit)
+    if data is not None and data[:4] == COMPRESSED_TAG:
+        # A disk System's compressed 'FKEY' sits in the System heap still
+        # compressed; expand it by its 'dcmp' into a handle of its own,
+        # kept there as its patches may be called for good.
+        expanded = decompressors.expand(t, data)
+        if expanded is None:
+            log.warning("FKEY %d: its 'dcmp' can't expand it", digit)
+            return False
+        heap = t.system.sys_heap
+        h = heap.new_handle_with(expanded)
+        if not h:
+            return False
+        heap.set_state(h, LOCKED | RESOURCE)
+        heap.lock(h)
+        addr = heap.deref(h)
+    else:
+        h = t.system.resources.get("FKEY", digit)
+        if not h:
+            return False
+        heap = t.system.heap_of(h)
+        heap.lock(h)
+        addr = heap.deref(h)
+    ctx = t.cpu.context()
+    t.in_fkey = True
+    try:
+        t.call_for(addr, ())
+    except SystemError68k as e:
+        log.warning("FKEY %d stopped (%s)", digit, e)
+        t.cpu.restore(ctx)
+    finally:
+        t.in_fkey = False
+    return True
+
+
+def _fkey_front(t) -> None:
+    """Run an 'FKEY' at the head of the event queue, taking its keyDown:
+    the capture is the queue's, not the caller's event mask's, so it
+    happens before the fetch below looks for an event of its own."""
+    if getattr(t, "in_fkey", False):
+        return
+    got, ev = t.process.events.peek(k.everyEvent, t.tb._next_update)
+    if not got:
+        return
+    digit = _fkey_digit(ev)
+    if digit is not None and _run_fkey(t, digit):
+        t.process.events.discard(ev)
 
 
 # =========================================================================
@@ -31,15 +113,29 @@ def WaitNextEvent(t, mask, event_p, sleep, mouse_rgn):
     glue_os.respond(t)
     glue_sony.put_back(t)
     sleep = glue_desk.time_wanted(t, max(sleep, 0))
-    patch = t.patches.get(GET_NEXT_EVENT)
-    if patch is not None and not t.in_gne_patch:
-        return _through_patch(t, patch, mask, event_p, sleep)
-    rgn = _rgn(t, mouse_rgn) if mouse_rgn else None
-    _stored_activates(t)
-    window_pictures(t)
-    _unanswered(t, mask)
-    with t.yielding():
-        got, ev = t.tb.WaitNextEvent(mask & 0xFFFF, sleep, rgn)
+    if not sleep and t.null_tick == tick_count():
+        sleep = to_next_tick()          # as GetNextEvent does
+    while True:
+        _fkey_front(t)
+        patch = t.patches.get(GET_NEXT_EVENT)
+        if patch is not None and not t.in_gne_patch:
+            got = _through_patch(t, patch.addr, mask, event_p, sleep)
+            if not got:
+                t.null_tick = tick_count()
+            return got
+        rgn = _rgn(t, mouse_rgn) if mouse_rgn else None
+        _stored_activates(t)
+        window_pictures(t)
+        _unanswered(t, mask)
+        with t.yielding():
+            got, ev = t.tb.WaitNextEvent(mask & 0xFFFF, sleep, rgn)
+        if got and not getattr(t, "in_fkey", False):
+            digit = _fkey_digit(ev)
+            if digit is not None and _run_fkey(t, digit):
+                continue                # captured: wait for the next event
+        break
+    if not got:
+        t.null_tick = ev.when
     return _returned(t, event_p, got, ev)
 
 
@@ -75,12 +171,19 @@ def GetNextEvent(t, mask, event_p):
     # processor too.
     glue_os.respond(t)
     glue_sony.put_back(t)
-    _stored_activates(t)
-    window_pictures(t)
-    _unanswered(t, mask)
-    wait = to_next_tick() if t.null_tick == tick_count() else 0
-    with t.yielding():
-        got, ev = t.process.events.get(mask & 0xFFFF, wait, t.tb._next_update)
+    while True:
+        _fkey_front(t)
+        _stored_activates(t)
+        window_pictures(t)
+        _unanswered(t, mask)
+        wait = to_next_tick() if t.null_tick == tick_count() else 0
+        with t.yielding():
+            got, ev = t.process.events.get(mask & 0xFFFF, wait, t.tb._next_update)
+        if got and not getattr(t, "in_fkey", False):
+            digit = _fkey_digit(ev)
+            if digit is not None and _run_fkey(t, digit):
+                continue                # captured: fetch the next event
+        break
     if not got:
         t.null_tick = ev.when
     t.tb._end_grow_preview()
@@ -110,7 +213,7 @@ def _stored_activates(t) -> None:
     windows that way, behind its palettes.  The deactivate comes first."""
     mem = t.mem
     for addr, active in ((lowmem.CurDeactive, False), (lowmem.CurActivate, True)):
-        p = mem.r32(addr) & ADDRESS_MASK
+        p = mem.r32(addr) & mem.system.addr_mask
         if p:
             mem.w32(addr, 0)
             t.process.events.post_activate(t.window(p) or p, active)
