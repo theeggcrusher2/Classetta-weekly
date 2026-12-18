@@ -30,6 +30,7 @@ from __future__ import annotations
 import collections
 import functools
 import logging
+import os
 import struct
 import sys
 import threading
@@ -39,7 +40,7 @@ from contextlib import contextmanager, nullcontext
 from typing import TYPE_CHECKING, Callable
 
 from .. import moof
-from ..memory import ADDRESS_MASK, BusError, from_mac, to_mac
+from ..memory import BusError, from_mac, to_mac
 from ..toolbox import lowmem
 from ..toolbox.files import ERIK, File
 from ..toolbox.events import ProcessKilled, tick_count, to_next_tick
@@ -47,17 +48,17 @@ from ..toolbox.menus import MenuInfo
 from ..toolbox.quickdraw import GRAY_PAT
 from ..toolbox.screen import DESK
 from ..toolbox.system import EMPTY_END, ROM_BASE, ROM_SIZE
+from ..trace import TraceRecorder
 from ..toolbox.types import Point, Rect
 from ..toolbox.windows import WindowRecord
 from . import cpu as m68k
 from . import decompressors, dispatch, timemgr, wdefs
-from .sound import ASC, ASC_BASE, SoundDriver, Speaker, gestaltHasASC, vSndEnb
+from .sound import ASC, ASC_BASE, ASC_SIZE, SoundDriver, Speaker, gestaltHasASC, vSndEnb
 from .sound_manager import SoundManager
 from .cpu import CPU
-from .cycles import RATE
-from .hardware import (IWM, IWM_BASE, VIA, VIA_BASE, Clock, map_empty, map_test_rom, vBufA,
-                       vBufB, vHeadSel)
-from .segload import Layout, SegmentLoader
+from .cycles import RATE, cycles
+from .hardware import IWM, VIA, Clock, map_empty, map_test_rom, vBufA, vBufB, vHeadSel
+from .segload import Layout, SegmentLoader, has_powerpc_code
 
 if TYPE_CHECKING:
     from concurrent.futures import Future
@@ -87,6 +88,7 @@ SYSTEM_ERRORS = {
     28: "stack ran into heap",
 }
 VBL_ADDR, VBL_COUNT = 6, 10    # in a VBLTask record
+DT_ADDR, DT_PARM = 8, 12       # in a DeferredTask record
 SOUND_BUFFER = 0x300            # 370 words, rounded up as the Mac Plus's is
 FINDER_INFO_PARAM = 16          # the application parameter with the Finder information's handle
 USE_ASYNC = 2                   # a serial port's use type: the Serial Driver's, not AppleTalk's
@@ -106,6 +108,40 @@ appOpen = 0                     # the Finder information's message: open the doc
 # does under load, isn't the program doing something else.
 POLLS = frozenset({0xA971, 0xA972, 0xA973, 0xA974, 0xA975, 0xA976, 0xA977,
                    0xA030, 0xA031, 0xA9B4})
+# FlushEvents between them, as Runaround and Run call it between asking
+# EventAvail for a key, keeps it asking, but doesn't wait itself: what came
+# in while it waited there it might throw away.  So does KeyTranslate, as
+# Space Junkie calls it between GetKeys, which is the same each time, and
+# so do the calls that only say where things are or set the port, which
+# change nothing the program or anyone sees, as ArcMac calls GetPort and
+# SetPort between SystemTask, EventAvail and TickCount, and IAGO PtInRect
+# between Button and StillDown.  So do locking a handle and unlocking it
+# again, and priming a Time Manager task, which runs at the tick after it's
+# due (see timemgr) whether the program asks or waits: Opening Night locks
+# and unlocks the handles of its timers, primes a task for the next, and
+# asks TickCount, OSEventAvail and GetMouse until it runs.
+_KEYS = {name: key for key, name in dispatch.NAMES.items()}
+KEEPS_POLLING = frozenset({0xA032, 0xA9C3} | {_KEYS[name] for name in (
+    "GetPort", "SetPort", "PtInRect", "PtInRgn", "FrontWindow", "GlobalToLocal",
+    "LocalToGlobal", "StripAddress", "HGetState", "HLock", "HUnlock", "PrimeTime")})
+# The calls at whose end an application's own WDEFs shape and draw the
+# windows whose frames need it (wdefs.refresh): the Window and Dialog
+# Managers' that make, show, move, size, highlight or close windows, and
+# the Event Manager's that a program waits in, for what the host did to its
+# windows meanwhile, such as bringing another application forward.  Only
+# these, not the next trap whatever it is: Excel 2.2a's WDEF is p-code
+# that enters Excel's interpreter, and entered from within a BlockMove its
+# interpreter makes, it left the interpreter returning to a segment that
+# isn't there.
+FRAMES_AT = frozenset(_KEYS[name] for name in (
+    "NewWindow", "GetNewWindow", "NewCWindow", "GetNewCWindow", "CloseWindow",
+    "DisposeWindow", "SetWTitle", "SelectWindow", "HideWindow", "ShowWindow", "ShowHide",
+    "HiliteWindow", "BringToFront", "SendBehind", "MoveWindow", "DragWindow", "GrowWindow",
+    "SizeWindow", "ZoomWindow", "TrackBox", "TrackGoAway", "DrawGrowIcon", "PaintOne",
+    "PaintBehind", "DrawNew", "CalcVis", "CalcVisBehind", "SetWinColor",
+    "NewDialog", "GetNewDialog", "NewColorDialog", "CloseDialog", "DisposeDialog",
+    "ModalDialog", "DialogSelect", "Alert", "StopAlert", "NoteAlert", "CautionAlert",
+    "GetNextEvent", "WaitNextEvent", "EventAvail", "SystemTask"))
 SPIN_GAP = 0.0005               # seconds
 SPIN_BUDGET = 0.002
 
@@ -206,18 +242,27 @@ SWAP_FONT = bytes.fromhex(
     "588f"              # addq.l #4,sp
     "4ed0")             # jmp (a0)
 # How the Device Manager waits for a synchronous request a driver hasn't
-# finished, A0 its parameter block: until ioResult isn't 1 any more.
+# finished, A0 its parameter block: until ioResult isn't 1 any more.  Each
+# time round, the host waits for the next tick (Runner._wait_for_tick).
 WAIT_FOR_IO = bytes.fromhex(
     "4a680010"          # wait: tst.w ioResult(a0)
-    "6efa"              # bgt.s wait
-    "30280010"          # move.w ioResult(a0),d0
+    "6f04"              # ble.s done
+    "4afc"              # the next tick
+    "60f6"              # bra.s wait
+    "30280010"          # done: move.w ioResult(a0),d0
     "48c0"              # ext.l d0
     "4e75")             # rts
+WAIT_FOR_IO_TICK = 6
 
+# How the Sound Manager's callers wait for a channel: until the word at A0
+# isn't 1 any more, then on to A1.  The host waits for each tick too.
 SOUND_WAIT = bytes.fromhex(
     "4a50"              # wait: tst.w (a0)
-    "6efc"              # bgt.s wait
-    "4ed1")             # jmp (a1)
+    "6f04"              # ble.s done
+    "4afc"              # the next tick
+    "60f8"              # bra.s wait
+    "4ed1")             # done: jmp (a1)
+SOUND_WAIT_TICK = 4
 
 
 def init_dispatcher(at: int, dispatcher: int) -> bytes:
@@ -235,6 +280,7 @@ def init_dispatcher(at: int, dispatcher: int) -> bytes:
 MAX_LATE = 20           # ticks a retrace catches up on when the host was late
 MAX_RETRACES = 6        # and after a break (see _retrace_tasks); after a longer gap, one
 MAX_TIME_TASKS = 64     # Time Manager tasks run at one tick, at most
+MAX_DEFERRED_TASKS = 64     # deferred tasks run at one tick, at most
 INTERRUPT_REGISTERS = 32  # what an interrupt handler keeps on the stack: A0-A3 and D0-D3
 
 VECTOR_ERRORS = {m68k.BUS_ERROR: 1, m68k.ADDRESS_ERROR: 2, m68k.ILLEGAL: 3,
@@ -307,17 +353,19 @@ class Machine:
     def __init__(self, system: System):
         self.system = system
         self.mem = system.mem
+        self.rom_base = system.rom_base     # the ROM page: over the top of its RAM
         self.owner: Runner | None = None    # before the CPU's clock asks after its timers
-        self.cpu = CPU(system.mem)
+        self.cpu = CPU(system.mem, system.model.cpu_core)
         self.clock = Clock()                # the VIA's and the drives', the same
+        self.chips = system.chips           # where the machine's chips answer
         self.via = VIA(button=lambda: not self.mem.r8(lowmem.MBState) & 0x80, clock=self.clock)
-        self.via.map(self.cpu.uc)
+        self.via.map(self.cpu.uc, *self.chips.via_window)
         self.via.on_page = system.screen.show_page
         self.iwm = IWM(head_select=lambda: bool(self.via.regs[vBufA] & vHeadSel),
                        clock=self.clock)
         self.iwm.surface = lambda drive, track, side: glue_sony.surface(self, drive, track, side)
         self.iwm.bits = lambda drive, track, side: glue_sony.bits(self, drive, track, side)
-        self.iwm.map(self.cpu.uc)
+        self.iwm.map(self.cpu.uc, *self.chips.iwm_window)
         self.tag_buffer = 0                 # where the disk driver puts the tags it reads too
         self.disk_position = 0              # and where on the disk it read or wrote up to
         self.sector_buffer = 0              # the File Manager's, for a sector it reads so
@@ -325,8 +373,7 @@ class Machine:
         self.ejected: dict[int, int] = {}   # drive: the tick its disk was ejected at
         self.put_back: set[int] = set()     # drives whose disk is back but not mounted
         self.choosing: dict[int, tuple[Future, list]] = {}  # drive: the disk the user chooses
-        map_test_rom(self.cpu.uc)
-        map_empty(self.cpu.uc, ROM_BASE + ROM_SIZE, EMPTY_END)
+        self._map_address_space()
         self.cpu.on_tick = self._tick
         self.cpu.timers_waiting = lambda: self.owner is not None and bool(self.owner.time_tasks.due)
         self.sound = SoundDriver(self)
@@ -334,8 +381,16 @@ class Machine:
         self.asc: ASC | None = None
         if system.model.hardware >> gestaltHasASC & 1:
             self.asc = ASC()
-            self.asc.map(self.cpu.uc)
-        self.speaker = Speaker(self.mem, self.via, system.sound, self.asc)
+            self.asc.map(self.cpu.uc, self.chips.asc)
+        elif not system.mmu_32_bit:
+            # Where the chip is on a colour 24-bit machine, reads 0 without
+            # one: Excel 1.5, where the ROM's version is below $0100,
+            # reads two words there and compares them with 'RA'.  On a
+            # 32-bit machine ASC_BASE is inside RAM, and _map_address_space
+            # has already mapped that hole as empty; mapping it again
+            # here would be an overlapping MMIO map.
+            map_empty(self.cpu.uc, ASC_BASE, ASC_BASE + ASC_SIZE)
+        self.speaker = Speaker(self.mem, self.via, system.sound, self.asc, self.cpu)
         self.cpu.sound_waiting = lambda: (self.sound.counting() or self.speaker.waiting
                                           or self.sound_manager.busy())
         self.cpu.watching = self._quiet_pages
@@ -348,6 +403,36 @@ class Machine:
         self._make_stubs()
         self._init_globals()
 
+    def _map_address_space(self) -> None:
+        """Map what answers to everything the address space holds beyond
+        RAM, so a stray read answers rather than faulting, as it does on
+        a Mac with nothing in a slot.
+
+        A 24-bit Mac's is macrt's own layout: the ROM's empty space under
+        the chips'.  A 32-bit machine's RAM reaches past both, and what
+        the core's static mapping doesn't cover is filled in around the
+        chips' windows: it all reads 0 and drops what's written, as the
+        Mac II's space above RAM does (see EMPTY_END)."""
+        uc = self.cpu.uc
+        if not self.system.mmu_32_bit:
+            map_test_rom(uc)
+            map_empty(uc, self.rom_base + ROM_SIZE, EMPTY_END)
+            return
+        chips = self.chips
+        # What answers for itself: RAM and the ROM page mirrored into its
+        # bytes, the chips, and the ASC if this model has one (mapped by
+        # its own map(), below; its room is kept out here).
+        taken = [(0, self.system.ram_size + ROM_SIZE), chips.via_window, chips.iwm_window]
+        if self.system.model.hardware >> gestaltHasASC & 1:
+            taken.append((chips.asc, chips.asc + 0x1000))
+        taken.append((self.rom_base, self.rom_base + ROM_SIZE))
+        taken.sort()
+        at = taken[0][1]
+        for lo, hi in taken[1:]:
+            map_empty(uc, at, lo)
+            at = hi
+        map_empty(uc, at, 1 << 32)         # past the ROM page, to the top
+
     def _quiet_pages(self) -> list[int]:
         """The pages a store to which may turn the sound on, for the CPU to
         hold in a run without slices: vBufB's while the speaker's off, the
@@ -356,9 +441,9 @@ class Machine:
             return []
         pages = []
         if self.via.regs[vBufB] & vSndEnb:
-            pages.append(VIA_BASE >> m68k.PAGE_BITS)
+            pages.append(self.chips.via >> m68k.PAGE_BITS)
         if self.asc is not None and not self.asc.waiting:
-            pages.append(ASC_BASE >> m68k.PAGE_BITS)
+            pages.append(self.chips.asc >> m68k.PAGE_BITS)
         return pages
 
     def _tick(self) -> None:
@@ -396,30 +481,34 @@ class Machine:
         # Where a program that looks past a trap's code for the ROM's next RTE,
         # to make an interrupt do nothing, finds one
         self.rte_stub = marks + 18
-        self.bomb_stub = ROM_BASE + 16      # every exception vector, until replaced
-        self.key_trans = ROM_BASE + 64      # Key2Trans, then Key1Trans 4 bytes on
-        self.wait_for_io = ROM_BASE + 116
-        self.io_done = ROM_BASE + 130       # JIODone's: glue_devices does it
-        self.cursor_vectors = ROM_BASE + 132
-        self.data_marks = ROM_BASE + 184    # what begins and ends a sector's data field
-        self.rd_data = ROM_BASE + 190       # the ROM's RdData: glue_sony does it
-        self.te_do_text = ROM_BASE + 192    # TextEdit's DoText: glue_textedit does it
-        self.a_line = ROM_BASE + 194        # the A-line trap dispatcher, for vector $28
-        self.init_dispatcher = ROM_BASE + 196
-        self.rd_addr = ROM_BASE + 210       # the ROM's RdAddr and AdrDisk: glue_sony does them
-        self.adr_disk = ROM_BASE + 212
-        self.mount_vol = ROM_BASE + 214     # _MountVol, as a program may have patched it
-        self.level_1_routines = ROM_BASE + 220      # Lvl1DT's, 8 of them
-        self.denibble = ROM_BASE + 316      # the six bits each byte on a disk stands for, from $96
-        self.sony_routines = ROM_BASE + 422     # the disk driver's other routines, 2 bytes each
-        self.level_1 = ROM_BASE + 434       # the VIA's interrupts' handler
-        self.sound_task = ROM_BASE + 478    # the Sound Driver's VBL task's: an RTS
-        self.sound_wait = ROM_BASE + 480    # where the Sound Manager's callers wait
-        self.address_marks = ROM_BASE + 486     # what begins and ends a sector's address field
-        self.swap_font = ROM_BASE + 492     # JSwapFont's
-        self.crsr_task = ROM_BASE + 512     # JCrsrTask's: the input globals do it
-        self.load_trap = ROM_BASE + 514     # _LoadSeg's _Debugger, with LoadTrap set
-        self.adb_service = ROM_BASE + 518   # the ADB devices' service routines: an RTS
+        self.bomb_stub = self.rom_base + 16      # every exception vector, until replaced
+        self.key_trans = self.rom_base + 64      # Key2Trans, then Key1Trans 4 bytes on
+        self.io_done = self.rom_base + 130       # JIODone's: glue_devices does it
+        self.cursor_vectors = self.rom_base + 132
+        self.cursor_task = self.rom_base + 502   # JCrsrTask's: an RTS, the cursor's the host's
+        self.data_marks = self.rom_base + 184    # what begins and ends a sector's data field
+        self.rd_data = self.rom_base + 190       # the ROM's RdData: glue_sony does it
+        self.te_do_text = self.rom_base + 192    # TextEdit's DoText: glue_textedit does it
+        self.a_line = self.rom_base + 194        # the A-line trap dispatcher, for vector $28
+        self.init_dispatcher = self.rom_base + 196
+        self.rd_addr = self.rom_base + 210       # the ROM's RdAddr and AdrDisk: glue_sony does them
+        self.adr_disk = self.rom_base + 212
+        self.mount_vol = self.rom_base + 214     # _MountVol, as a program may have patched it
+        self.level_1_routines = self.rom_base + 220      # Lvl1DT's, 8 of them
+        self.denibble = self.rom_base + 316      # the six bits each byte on a disk stands for, from $96
+        self.sony_routines = self.rom_base + 422     # the disk driver's other routines, 2 bytes each
+        self.level_1 = self.rom_base + 434       # the VIA's interrupts' handler
+        self.sound_task = self.rom_base + 478    # the Sound Driver's VBL task's: an RTS
+        self.address_marks = self.rom_base + 486     # what begins and ends a sector's address field
+        self.swap_font = self.rom_base + 492     # JSwapFont's
+        self.crsr_task = self.rom_base + 512     # JCrsrTask's: the input globals do it
+        self.load_trap = self.rom_base + 514     # _LoadSeg's _Debugger, with LoadTrap set
+        self.adb_service = self.rom_base + 518   # the ADB devices' service routines: an RTS
+        self.sound_wait = self.rom_base + 520    # where the Sound Manager's callers wait
+        self.wait_for_io = self.rom_base + 530
+        self.thread_exit = self.rom_base + 548   # where a Thread Manager thread's entry returns
+        # Where those wait for a tick
+        self.tick_waits = (self.sound_wait + SOUND_WAIT_TICK, self.wait_for_io + WAIT_FOR_IO_TICK)
         self.cpu.rom_interrupts = self.level_1
         self.cpu.no_handler = self.bomb_stub
         self.cpu.rom_level_1_routines = (self.level_1_routines,
@@ -436,6 +525,8 @@ class Machine:
         mem.write(self.wait_for_io, WAIT_FOR_IO)
         mem.write(self.sound_wait, SOUND_WAIT)
         mem.w16(self.io_done, ILLEGAL_WORD)
+        mem.w16(self.cursor_task, RTS)
+        mem.w32(lowmem.JCrsrTask, self.cursor_task)
         mem.w16(self.rd_data, ILLEGAL_WORD)
         mem.w16(self.rd_addr, ILLEGAL_WORD)
         mem.w16(self.adr_disk, ILLEGAL_WORD)
@@ -445,6 +536,7 @@ class Machine:
         mem.w16(self.crsr_task, ILLEGAL_WORD)
         mem.write(self.load_trap, struct.pack(">HH", DEBUGGER, RTS))
         mem.w16(self.a_line, ILLEGAL_WORD)
+        mem.w16(self.thread_exit, ILLEGAL_WORD)
         mem.write(self.init_dispatcher, init_dispatcher(self.init_dispatcher, self.a_line))
         mem.write(self.cursor_vectors, CURSOR_VECTORS)
         mem.write(self.swap_font, SWAP_FONT)
@@ -463,13 +555,13 @@ class Machine:
         that an application leaving part pointed into it."""
         mem = self.mem
         for v in range(2, 64):
-            if part.start <= mem.r32(4 * v) & ADDRESS_MASK < part.end:
+            if part.start <= mem.r32(4 * v) & self.mem.system.addr_mask < part.end:
                 mem.w32(4 * v, self.vector(v))
         for vector, rom in ((lowmem.RdAddr, self.rd_addr), (lowmem.RdData, self.rd_data),
                             (lowmem.AdrDisk, self.adr_disk), (lowmem.TEDoText, self.te_do_text),
                             (lowmem.JSwapFont, self.swap_font), (lowmem.JCrsrTask, self.crsr_task),
                             *self._level_1_table(), *self._sony_table()):
-            if part.start <= mem.r32(vector) & ADDRESS_MASK < part.end:
+            if part.start <= mem.r32(vector) & self.mem.system.addr_mask < part.end:
                 mem.w32(vector, rom)
         if part.start <= self.tag_buffer < part.end:
             self.tag_buffer = 0
@@ -509,15 +601,36 @@ class Machine:
         # MacWrite won't print, quit or open a desk accessory while it's 0,
         # in case The Monkey would.
         mem.w16(lowmem.MonkeyLives, 0xFFFF)
+        # Lo3Bytes is always $00FFFFFF, in 32-bit mode too: it is the
+        # mask code (the ROM's own Resource Manager included) ANDs a
+        # reference entry's attributes-and-offset long with to get the
+        # 24-bit offset, and AppWare's _ResourceStub patch does exactly
+        # that.  Tying it to the addressing mode's mask left the
+        # attributes byte in the offset and every AppWare segment load
+        # read at a wild file position (eofErr).
         mem.w32(lowmem.Lo3Bytes, 0x00FFFFFF)
         mem.w32(lowmem.MinusOne, 0xFFFFFFFF)
         mem.w32(lowmem.OneOne, 0x00010001)
         mem.w8(lowmem.CrsrCouple, 0xFF)
         mem.w16(lowmem.FSFCBLen, 94)                # HFS
-        mem.w8(lowmem.MMU32Bit, 0)
+        mem.w8(lowmem.MMU32Bit, 1 if model.mmu_32_bit else 0)
         mem.w16(lowmem.HWCfgFlags, 0x1000 if model.fpu else 0)
         mem.w16(lowmem.ScrVRes, 72)
         mem.w16(lowmem.ScrHRes, 72)
+        # The initialization code determines these (Inside Macintosh:
+        # Operating System Utilities, Start Manager, "Global Timing
+        # Variables"): how many times a DBRA can be executed a millisecond,
+        # and the SCC and the SCSI chip accessed.  macrt's are how many
+        # times round a loop of a DBRA, and of a TST.B (A0) and a DBRA, the
+        # cycle model lets the core go a millisecond when --speed paces it.
+        # Unpaced, it goes round faster than a word counts, so they're the
+        # most a word holds as programs take it, signed: Sesame Street
+        # Letters draws every other row while TimeDBRA is 5004 or less.
+        dbra, tst = cycles(b"\x51\xC8", 0), cycles(b"\x4A\x10", 0)     # DBRA D0; TST.B (A0)
+        rate = self.cpu.rate
+        for at, took in ((lowmem.TimeDBRA, dbra), (lowmem.TimeSCCDB, tst + dbra),
+                         (lowmem.TimeSCSIDB, tst + dbra)):
+            mem.w16(at, min(0x7FFF, rate // 1000 // took) if rate else 0x7FFF)
         double, caret, thresh, rate, ap_font = 32, 32, 16, 4, 3     # ticks; Geneva
         volume = 7                                  # the VIA's, as it starts (hardware.VIA)
         mem.w32(lowmem.DoubleTime, double)
@@ -558,10 +671,10 @@ class Machine:
         mem.w8(lowmem.AlarmState, 0xFE)
         mem.write(lowmem.DeskPattern, DESK)
         mem.write(lowmem.DragPattern, GRAY_PAT)
-        mem.w32(lowmem.VIA, VIA_BASE)
-        mem.w32(lowmem.IWM, IWM_BASE)
+        mem.w32(lowmem.VIA, self.chips.via)
+        mem.w32(lowmem.IWM, self.chips.iwm)
         if self.asc is not None:
-            mem.w32(lowmem.ASCBase, ASC_BASE)
+            mem.w32(lowmem.ASCBase, self.chips.asc)
         mem.w32(lowmem.RdAddr, self.rd_addr)
         mem.w32(lowmem.RdData, self.rd_data)
         mem.w32(lowmem.AdrDisk, self.adr_disk)
@@ -588,6 +701,9 @@ class Machine:
         glue_sony.set_up_vars(mem, sony)
         # Programs that load code call this before they run it.
         mem.w32(lowmem.jCacheFlush, self.stub_for(dispatch.trap_key(0xA0BD)))  # FlushCodeCache
+        mem.w32(lowmem.jUnnamed_BF, self.stub_for(dispatch.trap_key(0xA0BF)))  # unnamed trap $A0BF
+        mem.w32(lowmem.jUnnamed_C0, self.stub_for(dispatch.trap_key(0xA0C0)))  # unnamed trap $A0C0
+        mem.w32(lowmem.jDTInstall, self.stub_for(dispatch.trap_key(0xA082)))   # DTInstall
         glue_devices.init(self)
 
     # =====================================================================
@@ -675,34 +791,77 @@ def finder_information(documents: list[tuple[int, File]]) -> bytes:
 
 
 class Runner:
-    """One 68k application's main loop; it is the trap context the glue
-    gets as t."""
+    """One application's main loop; it is the trap context the glue
+    gets as t.  Runs 68k code by default; with cpu_type="ppc" it runs
+    PowerPC code on the PPC CPU core instead."""
 
-    def __init__(self, process: Process, layout: Layout):
+    def __init__(self, process: Process, layout: Layout | None = None,
+                 cpu_type: str = "m68k"):
         self.process = process
         self.system = process.system
         self.mem = process.system.mem
         self.screen = process.system.screen
-        self.machine = machine_for(process.system)
-        self.cpu = self.machine.cpu
-        self.layout = layout
-        self.segments = SegmentLoader(self, layout)
+        self.cpu_type = cpu_type
+        if cpu_type == "ppc":
+            from ..ppc.cpu import CPU as PPC_CPU
+            self.cpu = PPC_CPU(self.mem)
+            self.machine = None
+            self.layout = None
+            self.segments = None
+            from ..ppc.traps import dispatcher as ppc_dispatcher
+            self.ppc_dispatcher = ppc_dispatcher
+            # A PPC-only run never builds the 68k Machine whose init
+            # leaves the system event mask at "everything but keyUp";
+            # without it EventQueue.post discards every host click/key.
+            if not self.mem.r16(lowmem.SysEvtMask):
+                self.mem.w16(lowmem.SysEvtMask, 0xFFEF)
+                self.mem.w8(lowmem.SEvtEnb, 0xFF)
+            # Likewise the Device Manager's unit table: glue_devices.init
+            # makes it for the 68k Machine, which a PPC-only run never
+            # builds, leaving UTableBase 0. PPC programs that install
+            # their own drivers (MPEGSplit's ".console") read it back
+            # through GetDCtlEntry and fault on the empty table.
+            if not self.mem.r32(lowmem.UTableBase):
+                from .glue_devices import UNITS
+                table = self.system.sys_heap.new_ptr(4 * UNITS, clear=True)
+                self.mem.w32(lowmem.UTableBase, table)
+                self.mem.w16(lowmem.UnitNtryCnt, UNITS)
+            # A 68k CPU core for mixed-mode 68k<->PowerPC transitions.
+            # Built lazily on first mixed-mode call (see MixedModeManager).
+            self.cpu_68k: CPU | None = None
+        else:
+            self.machine = machine_for(process.system)
+            self.cpu = self.machine.cpu
+            self.layout = layout
+            self.segments = SegmentLoader(self, layout)
+            # A PPC CPU core for mixed-mode PowerPC<->68k transitions.
+            self.cpu_ppc: CPU | None = None
+        # The Mixed Mode Manager, built on first use so PPC-only and
+        # 68k-only processes don't pay its cost unless they switch ISAs.
+        self.mixed_mode: MixedModeManager | None = None
         self.tb: Toolbox | None = None
         self.ctx = None
         self.holding = False
         self.expanding = False                      # running a 'dcmp'
-        # Trap key -> address, from SetTrapAddress; the INITs' are everyone's.
-        self.patches: dict[int, int] = dict(process.system.init_patches)
+        # Trap key -> TrapPatch, from SetTrapAddress; the INITs' are everyone's.
+        self.patches: dict[int, TrapPatch] = dict(process.system.init_patches)
+        self.recorder: TraceRecorder | None = None   # trap recording sink, if any
         self.history: collections.deque = collections.deque(maxlen=16)
         self.reported: set[str] = set()
         self.unimplemented_calls: collections.Counter = collections.Counter()
+        # The traps it asked GetTrapAddress for, and the Gestalt selectors
+        # it asked about, that macrt hasn't: a program that looks before it
+        # calls takes another way without making an unimplemented call.
+        self.missing_asked: collections.Counter = collections.Counter()
         self.internal_error: str | None = None      # the traceback, if macrt failed running it
+        self._ppc_fault_pc: int | None = None       # last PPC fault address, to avoid retry loops
+        self._ppc_fetch_fault_pc: int | None = None # last PPC fetch-fault address, to avoid retry loops
         self.temp_handles: set[int] = set()         # TempNewHandle's
         self.trace = False
         self.menu_rect = 0          # mbRect's answer while MenuSelect pulls a menu down
         self.retrace_tick = 0       # when its VBL tasks were last counted down
         self.catch_up = 1           # the most ticks the next count makes up for
-        self.null_tick = -1         # when GetNextEvent last had nothing for it
+        self.null_tick = -1         # when GetNextEvent or WaitNextEvent last had nothing
         self.updated = (None, -1, 0)    # the update event it was last given: window, when, begun
         self.cpu_time = time.monotonic  # its thread's processor time, once it runs
         self.polled = -SPIN_GAP     # when the last of POLLS returned, if no other trap since
@@ -712,7 +871,54 @@ class Runner:
         self.ticks_failed = False   # a tick while it waited went wrong
         self.time_tasks = timemgr.TimeTasks()
         self.in_wdef = 0            # how deep in calls to its own WDEFs
+        self.thread_id: int | None = None   # its thread's, once it runs
         process.events.enabled = lambda: self.mem.r16(lowmem.SysEvtMask)
+        process.heap.grow_zone = self.call_grow_zone
+
+    def _ensure_mixed_mode(self) -> MixedModeManager:
+        """Build both CPU cores and the MixedModeManager on first use.
+        Called from the $AAFE trap handler when a mode switch is needed."""
+        if self.mixed_mode is not None:
+            return self.mixed_mode
+        from ..mixed_mode import MixedModeManager
+        # Ensure both CPUs exist
+        if self.cpu_type == "ppc":
+            if self.cpu_68k is None:
+                from .cpu import CPU as CPU68K
+                self.cpu_68k = CPU68K(self.mem)
+            cpu_68k = self.cpu_68k
+            cpu_ppc = self.cpu
+        else:
+            if self.cpu_ppc is None:
+                from ..ppc.cpu import CPU as CPUPPC
+                self.cpu_ppc = CPUPPC(self.mem)
+            cpu_68k = self.cpu
+            cpu_ppc = self.cpu_ppc
+        mm = MixedModeManager(cpu_68k, cpu_ppc, self)
+        self.mixed_mode = mm
+        return mm
+
+    @property
+    def cycles(self) -> int:
+        """The 68000 instruction cycles this process has run, counted per
+        block: the instruction-budget counter.  Zero until the core runs."""
+        return self.cpu.cycles
+
+    @property
+    def frame_phase(self) -> dict:
+        """Where in a screen frame the process is: whether VBL tasks are
+        counting down, the retrace is pending, and the Time/Deferred
+        managers have work.  The frame-phase profiling counters."""
+        cpu = self.cpu
+        if self.cpu_type == "ppc":
+            return {"vbl": getattr(cpu, "vbl_counting", lambda: False)(),
+                    "retrace": bool(getattr(cpu, "retrace_pending", False)),
+                    "timers": cpu.timers_waiting() if callable(cpu.timers_waiting) else False,
+                    "deferred": False}
+        return {"vbl": cpu.vbl_counting(),
+                "retrace": bool(cpu.retrace_pending),
+                "timers": cpu.timers_waiting(),
+                "deferred": cpu.deferred_waiting()}
 
     # =====================================================================
     # Life cycle
@@ -723,12 +929,19 @@ class Runner:
         if toolbox is not None:
             toolbox.wdefs = wdefs.WindowDefinitions(self)
         self.cpu_time = thread_clock()
+        self.thread_id = threading.get_ident()
+        if self.cpu_type == "ppc":
+            self._run_ppc(toolbox)
+            return
         self.machine.acquire(self)
         self.holding = True
         try:
             if self.process.events.killed:
                 raise ProcessKilled()
             entry = self._start()
+            # The startup INITs, once, in the first 68k guest's thread
+            # with its stack and A5 in place (controlpanel.run_boot_inits).
+            controlpanel.run_boot_inits(self)
             if self.layout is controlpanel.LAYOUT:
                 controlpanel.run(self)
             else:
@@ -745,6 +958,7 @@ class Runner:
             where = (f" in {dispatch.trap_name(self.history[-1][0])}" if self.history else "")
             self._report(SystemError68k(0, f"{type(e).__name__}{where}: {e}"))
         finally:
+            glue_threads.forget(self)
             glue_process.free_temp_memory(self)
             glue_devices.forget(self)
             glue_components.forget(self)
@@ -761,6 +975,161 @@ class Runner:
                 log.info("%s called traps macrt doesn't implement: %s",
                          self.process.name, summary)
 
+    def _ppc_reg_dump(self, cpu) -> None:
+        """With MACRT_PPC_TRACE, print every register at a PPC stop:
+        ctr/lr say whether the app branched through a count register
+        (bctrl to a bad pointer) or returned to a bad link register."""
+        if os.environ.get("MACRT_PPC_TRACE"):
+            regs = " ".join(f"r{n}={cpu.r(n):#010x}" for n in range(32))
+            print(f"PPCREGS {regs} lr={cpu.lr:#x} ctr={cpu.ctr:#x}",
+                  flush=True)
+
+    def _run_ppc(self, toolbox: Toolbox) -> None:
+        """Run a PowerPC application.  Sets up PPC registers, enters the
+        PEF entry point, and runs the CPU loop dispatching sc traps to
+        Python Toolbox handlers."""
+        cpu = self.cpu
+        entry = self.process.ppc_entry_point
+        if entry is not None:
+            cpu.pc = entry
+        # Set up the stack pointer and initial registers for a PPC app.
+        # The stack grows down from above the CFM import region; LR
+        # starts at the exit stub, so a main that simply returns ends
+        # the run instead of branching to zero.
+        cpu.set_r(1, self.process.ppc_stack_top or 0x8000)
+        cpu.set_r(0, 0)                # trap number (0 = no trap yet)
+        if self.process.ppc_toc_base is not None:
+            cpu.set_r(2, self.process.ppc_toc_base)  # TOC base for CFM imports
+        if self.process.ppc_exit_stub is not None:
+            cpu.set_lr(self.process.ppc_exit_stub)
+        cpu.toolbox = self             # Runner: trap handlers reach patches, yielding, call, etc.
+        self.holding = True
+        # The guest sees its own switched low-memory globals (ApplLimit,
+        # CurStackBase, resource-map handles, ...), as under Machine.acquire
+        # for a 68k guest; without this it reads whatever another process
+        # left in raw memory.  Handlers use t.process.world for the same
+        # values, so both views agree.
+        self.process.world.switch_in()
+        try:
+            # System 7 opens an AE-aware app with an Open Application (or
+            # Documents) event, as the 68k _start posts; without it a PPC
+            # app that waits for its 'oapp' handler -- BSNG's PPC host
+            # installs one and then only polls events -- never opens its
+            # window.
+            glue_aevents.launched(self, self._documents())
+            while True:
+                event = cpu.run(0xFFFFFFFF)
+                if event.kind == "trap":
+                    # A synthesized CFM import stub traps here first:
+                    # its sc carries no trap word, the stub address
+                    # names the import.  Dispatch by name, result in
+                    # r3, and return to the caller's LR.
+                    info = self.process.ppc_stub_map.get(event.at)
+                    if info is not None:
+                        from ..ppc.imports import dispatch_import
+                        result = dispatch_import(self, cpu, info)
+                        if result is None:
+                            break       # main returned, or ExitToShell
+                        cpu.set_r(3, result & 0xFFFFFFFF)
+                        if not cpu.lr:
+                            break
+                        cpu.pc = cpu.lr
+                        continue
+                    # Handle the system call through the PPC trap dispatcher
+                    result = self.ppc_dispatcher.dispatch(cpu, event.detail)
+                    if result is not None:
+                        cpu.set_r(3, result & 0xFFFFFFFF)  # return value in r3
+                    # cpu.pc = event.at  # _intr already advanced PC past sc
+                elif event.kind == "until":
+                    break  # reached the end
+                elif event.kind == "interrupted":
+                    break  # interrupted
+                elif event.kind == "exception":
+                    # On PowerPC, some PPC-era 68k applications encounter
+                    # the Mixed Mode Manager trap $AAFE as an illegal
+                    # instruction (the emulator would normally switch
+                    # modes here).  Skip past the $AAFE word so execution
+                    # can continue -- this keeps apps like MacPython20b1,
+                    # iTarget, Flash 5 and BBEdit 6.x from dying on the
+                    # stub.  Full 68k<->PowerPC mode switching is pending.
+                    if self.cpu_type == "ppc":
+                        try:
+                            w = self.mem.r32(event.at & self.mem.system.addr_mask)
+                            if (w & 0xFFFF0000) == 0xAAFE0000:
+                                cpu.pc = (event.at + 4) & cpu.mask
+                                cpu.set_r(3, 0)
+                                continue
+                        except Exception:
+                            pass
+                    log.error("PPC exception 0x%02X at PC 0x%06X",
+                              event.detail, event.at)
+                    self._ppc_reg_dump(cpu)
+                    self.internal_error = f"PPC exception 0x{event.detail:02X}"
+                    break
+                elif event.kind == "fault":
+                    # On PowerPC, unresolved CFM import stubs may try to
+                    # write to garbage addresses (TOC entries not yet
+                    # resolved).  Retry with r12 zeroed so the store lands
+                    # at address 0 (mapped RAM) and execution can continue
+                    # through the import stub.  Track the faulting PC to
+                    # avoid infinite loops on the same instruction.
+                    if self.cpu_type == "ppc" and event.detail == 6:
+                        if event.at == self._ppc_fault_pc:
+                            # Same instruction faults again: give up
+                            log.error("PPC fault at PC 0x%06X: errno %d",
+                                      event.at, event.detail)
+                            self._ppc_reg_dump(cpu)
+                            self.internal_error = f"PPC fault at 0x{event.at:06X}"
+                            break
+                        self._ppc_fault_pc = event.at
+                        cpu.set_r(12, 0)
+                        cpu.set_r(0, 0)
+                        cpu.pc = event.at  # re-execute the faulting instruction
+                        continue
+                    # Fetch faults (errno 8) on PPC: typically branching to
+                    # an unresolved import stub's return address, or to PEF
+                    # data sections that contain a routine descriptor instead
+                    # of executable code.  Skip past the faulting
+                    # instruction and continue with r3=0; track the faulting
+                    # PC to avoid infinite loops on the same address.
+                    if self.cpu_type == "ppc" and event.detail == 8:
+                        if event.at == self._ppc_fetch_fault_pc:
+                            # Same instruction faults again: give up
+                            log.error("PPC fetch fault at PC 0x%06X: errno %d",
+                                      event.at, event.detail)
+                            self._ppc_reg_dump(cpu)
+                            self.internal_error = f"PPC fetch fault at 0x{event.at:06X}"
+                            break
+                        self._ppc_fetch_fault_pc = event.at
+                        cpu.pc = (event.at + 4) & cpu.mask
+                        cpu.set_r(3, 0)
+                        continue
+                    log.error("PPC fault at PC 0x%06X: errno %d",
+                              event.at, event.detail)
+                    self._ppc_reg_dump(cpu)
+                    self.internal_error = f"PPC fault at 0x{event.at:06X}"
+                    break
+        except ProcessKilled:
+            raise
+        except Exception as e:  # noqa: BLE001
+            traceback.print_exc()
+            self.internal_error = traceback.format_exc()
+        finally:
+            self.process.world.switch_out()
+            glue_threads.forget(self)
+            glue_process.free_temp_memory(self)
+            if self.cpu_type == "ppc":
+                pass  # PPC: no 68k device/component cleanup needed
+            else:
+                glue_devices.forget(self)
+                glue_components.forget(self)
+                self.machine.sound.forget(self)
+                self.machine.sound_manager.forget(self)
+                self.machine.reset_vectors(self.process.partition)
+                self.machine.via.main_page()
+            if self.holding:
+                self.holding = False
+
     def _start(self) -> int:
         """Registers and memory as the Segment Loader leaves them at launch."""
         cpu, part, world = self.cpu, self.process.partition, self.process.world
@@ -773,6 +1142,10 @@ class Runner:
         cpu.sp = part.stack_base
         cpu.push32(self.machine.exit_stub)
         entry = self.segments.install()
+        app = self.process.app
+        if app is not None and has_powerpc_code(app):
+            log.info("%s also has PowerPC code (a 'cfrg' resource); macrt runs its 68k code",
+                     self.process.name)
         documents = self._documents()
         info = self.process.finder_info
         if info is None:
@@ -787,7 +1160,10 @@ class Runner:
         glue_aevents.launched(self, documents)
         self.process.resources.load_hook = (
             lambda m, e, force: glue_resources.load_resource(self, m, e, force))
+        self.process.resources.get_hook = (
+            lambda rtype, rid, one: glue_resources.get_resource(self, rtype, rid, one))
         self.process.resources.decompressor = lambda data: decompressors.expand(self, data)
+        self.system.resources.decompressor = lambda data: decompressors.expand(self, data)
         return entry
 
     def _documents(self) -> list[tuple[int, File]]:
@@ -809,7 +1185,7 @@ class Runner:
         lines = [f"macrt: {self.process.name} stopped: {e}", "  " + self.cpu.registers()]
         if self.history:
             lines.append("  last traps: " + ", ".join(
-                f"{dispatch.trap_name(w)} at ${pc & ADDRESS_MASK:06X}" for w, pc in self.history))
+                f"{dispatch.trap_name(w)} at {self.mem.addr_str(pc)}" for w, pc in self.history))
         print("\n".join(lines), file=sys.stderr)
         report = getattr(self.tb._d, "report_system_error", None) if self.tb is not None else None
         if report is not None:
@@ -845,7 +1221,7 @@ class Runner:
             elif kind == "exception":
                 self._exception(ev.code, ev.pc)
             else:
-                raise SystemError68k(1, f"unicorn error {ev.code} at ${ev.pc:06X} "
+                raise SystemError68k(1, f"unicorn error {ev.code} at {self.mem.addr_str(ev.pc)} "
                                         "(an access outside RAM?)", ev.pc)
 
     def _vertical_retrace(self) -> None:
@@ -855,9 +1231,10 @@ class Runner:
         reach 0, with A0 pointing at the task.  A task that wants to run
         again sets its count again.  After them at each tick, the Sound
         Driver's task and the Sound Manager's channels make the sound
-        buffer's frame, and the speaker plays it.  Then the
-        VIA may interrupt it (_via_interrupt).  While the application has
-        interrupts masked, it waits."""
+        buffer's frame, and the speaker plays it.  Then the deferred
+        tasks they queued run (_deferred_tasks), and the VIA may interrupt
+        it (_via_interrupt).  While the application has interrupts masked,
+        it waits."""
         cpu = self.cpu
         if cpu.sr & m68k.INTERRUPT_MASK:
             self.catch_up = min(self.catch_up, MAX_RETRACES)
@@ -866,24 +1243,26 @@ class Runner:
         self.ticks_failed = False
         self._retrace_tasks()
         self._time_tasks()
+        self._deferred_tasks()
         self._via_interrupt()
 
     def wants_ticks(self) -> bool:
         """Whether something is to happen at the ticks to come: a VBL task
-        counting down, a Time Manager task waiting, or a sound to make or
-        play.  With its machine held."""
+        counting down, a Time Manager task or a deferred task waiting, or a
+        sound to make or play.  With its machine held."""
         cpu = self.cpu
         return not (self.ticks_failed or self.process.events.killed) and bool(
-            cpu.vbl_counting() or self.time_tasks.due or cpu.sound_waiting())
+            cpu.vbl_counting() or self.time_tasks.due or cpu.deferred_waiting()
+            or cpu.sound_waiting())
 
     def idle_tick(self) -> None:
         """A tick while the application waits for the host (for an event, a
         menu, the end of a Delay), from the machine's ticker: its VBL
-        tasks, its sound and its Time Manager tasks, as the vertical
-        retrace interrupt would have them go on.  Not the VIA's interrupt,
-        which mustn't come in the middle of a trap.  If something goes
-        wrong, the ticks stop until the application's own code has them
-        again, to meet it there."""
+        tasks, its sound, its Time Manager tasks and its deferred tasks, as
+        the vertical retrace interrupt would have them go on.  Not the VIA's
+        interrupt, which mustn't come in the middle of a trap.  If something
+        goes wrong, the ticks stop until the application's own code has
+        them again, to meet it there."""
         cpu = self.cpu
         if cpu.sr & m68k.INTERRUPT_MASK:
             self.catch_up = min(self.catch_up, MAX_RETRACES)
@@ -892,6 +1271,7 @@ class Runner:
         try:
             self._retrace_tasks()
             self._time_tasks()
+            self._deferred_tasks()
         except Exception:  # noqa: BLE001 - a system error, or the process killed
             log.debug("%s: a tick while it waited failed", self.process.name, exc_info=True)
             cpu.restore(ctx)
@@ -924,11 +1304,11 @@ class Runner:
             sound, speaker = self.machine.sound, self.machine.speaker
             manager = self.machine.sound_manager
             for _ in range(ticks):
-                task = mem.r32(lowmem.VBLQueue + 2) & ADDRESS_MASK
+                task = mem.r32(lowmem.VBLQueue + 2) & mem.system.addr_mask
                 for _ in range(m68k.MAX_VBL_TASKS):     # a queue that goes round, once
                     if not task:
                         break
-                    after = mem.r32(task) & ADDRESS_MASK    # before the task can remove itself
+                    after = mem.r32(task) & mem.system.addr_mask    # before the task can remove itself
                     count = mem.r16s(task + VBL_COUNT)
                     if count > 0:
                         mem.w16(task + VBL_COUNT, count - 1)
@@ -997,37 +1377,59 @@ class Runner:
                 tasks.running = None
         cpu.restore(ctx)
 
+    def _deferred_tasks(self) -> None:
+        """Run the application's deferred tasks, each taken out of the
+        queue before it runs, with dtParm in A1 (Inside Macintosh:
+        Processes).  At the end of a tick's tasks, as an interrupt's
+        handler runs them, and at the interrupt's priority still: one
+        queued by a task that ran this tick runs now, one queued by the
+        application itself at the next tick."""
+        mem = self.mem
+        if not mem.r32(lowmem.DTQueue + 2) & mem.system.addr_mask:
+            return
+        cpu = self.cpu
+        ctx = cpu.context()
+        self._interrupt_frame()
+        for _ in range(MAX_DEFERRED_TASKS):
+            task = mem.r32(lowmem.DTQueue + 2) & mem.system.addr_mask
+            if not task:
+                break
+            glue_os.Dequeue(self, task, lowmem.DTQueue)
+            routine = mem.r32(task + DT_ADDR) & mem.system.addr_mask
+            if routine:
+                cpu.set_a(1, mem.r32(task + DT_PARM))
+                self._jsr(routine)
+        cpu.restore(ctx)
+
     def _own_a_line(self, pc: int) -> bool:
         """Whether the trap at pc goes to a handler the program has put in
         vector $28, as every A-line instruction goes to the vector's.  Not
         one in the stubs or the ROM's MountVol: called through its address,
         a trap's routine is the ROM's code itself."""
-        if self.mem.r32(4 * m68k.LINE_A) & ADDRESS_MASK == self.machine.a_line:
+        if self.mem.r32(4 * m68k.LINE_A) & self.mem.system.addr_mask == self.machine.a_line:
             return False
         start, end = self.machine.stubs
-        pc &= ADDRESS_MASK
+        pc &= self.mem.system.addr_mask
         return not start <= pc < end and pc != self.machine.mount_vol
 
     def _trap(self, word: int, pc: int) -> None:
         cpu = self.cpu
         part = self.process.partition
-        if part.left_a5 and cpu.a(5) & ADDRESS_MASK == part.left_a5:
+        if part.left_a5 and cpu.a(5) & self.mem.system.addr_mask == part.left_a5:
             # A5 is back where it was before an InitGraf at another A5, and
             # QuickDraw's globals with it: DD Expand finds the screen's
             # bounds through an InitGraf on a stack frame, then goes back.
             part.a5, part.left_a5 = part.left_a5, 0
-        if (self.process.frames_due and not self.in_wdef
-                and not cpu.sr & m68k.INTERRUPT_MASK):
-            wdefs.refresh(self)     # windows its own WDEFs are to shape and draw
         self.history.append((word, pc))
         self.screen.tick()          # show what it's written in the screen buffer
+        self._record(word, pc)
         if self.trace:
             log.debug("%s: %s at $%06X", self.process.name, dispatch.describe(self, word), pc)
         start, end = self.machine.stubs
-        via_stub = start <= (pc & ADDRESS_MASK) < end
-        if pc & ADDRESS_MASK == self.machine.return_stub:
+        via_stub = start <= (pc & self.mem.system.addr_mask) < end
+        if pc & self.mem.system.addr_mask == self.machine.return_stub:
             raise SystemError68k(3, "returned through a callback that wasn't called")
-        if pc & ADDRESS_MASK == self.machine.load_trap:
+        if pc & self.mem.system.addr_mask == self.machine.load_trap:
             cpu.pc = pc + 2             # no debugger to stop in: on to the routine
             return
         key = dispatch.trap_key(word)
@@ -1043,7 +1445,7 @@ class Runner:
             if patch is not None:
                 if not word & 0x400:
                     cpu.push32(pc + 2)
-                cpu.pc = patch
+                cpu.pc = patch.addr
                 return
             cpu.pc = cpu.pop32() if word & 0x400 else pc + 2
             self._dispatch(word, pc)
@@ -1055,11 +1457,15 @@ class Runner:
         else:
             patch = self.patches.get(key)
             if patch is not None:
-                self._call_os_patch(patch, word, pc + 2)
+                self._call_os_patch(patch.addr, word, pc + 2)
                 return
         cpu.pc = pc + 2
         self._dispatch(word, pc)
         cpu.set_cc_from_word(cpu.d(0))
+
+    def _record(self, word: int, pc: int) -> None:
+        if self.recorder is not None:
+            self.recorder.add(word, pc, self.patches)
 
     def _vectored_trap(self) -> None:
         """The ROM's A-line dispatcher, jumped to as through vector $28,
@@ -1068,20 +1474,23 @@ class Runner:
         cpu = self.cpu
         cpu.return_from_exception()
         pc = cpu.pc
-        self._trap(self.mem.r16(pc & ADDRESS_MASK), pc)
+        self._trap(self.mem.r16(pc & self.mem.system.addr_mask), pc)
 
     def _dispatch(self, word: int, pc: int) -> None:
-        poll = dispatch.trap_key(word) in POLLS
+        key = dispatch.trap_key(word)
+        poll = key in POLLS
         if poll:
             self._polling()
         try:
             dispatch.dispatch(self, word, pc)
         except dispatch.UnknownTrap as e:
-            raise SystemError68k(12, str(e), pc & ADDRESS_MASK) from None
+            raise SystemError68k(12, str(e), pc & self.mem.system.addr_mask) from None
         except BusError as e:           # it passed the trap a bad pointer or handle
-            raise SystemError68k(1, f"in {dispatch.trap_name(word)} at ${pc & ADDRESS_MASK:06X}: "
-                                    f"{e}", pc & ADDRESS_MASK) from None
-        self.polled = self.cpu_time() if poll else -SPIN_GAP
+            raise SystemError68k(1, f"in {dispatch.trap_name(word)} at {self.mem.addr_str(pc)}: "
+                                    f"{e}", pc & self.mem.system.addr_mask) from None
+        if key in FRAMES_AT:
+            wdefs.refresh(self)
+        self.polled = self.cpu_time() if poll or key in KEEPS_POLLING else -SPIN_GAP
 
     def _polling(self) -> None:
         """One of POLLS: if the program has done nothing but ask for
@@ -1095,11 +1504,17 @@ class Runner:
             return
         if now - self.spun_from < SPIN_BUDGET:
             return
+        self._wait_for_tick()
+        self.spun_from = self.cpu_time()
+
+    def _wait_for_tick(self) -> None:
+        """The program has nothing to do until the next tick, or input:
+        the host waits for them, and other applications may run.  Not at
+        a tick, with interrupts masked, or paced, where it goes on."""
         if (self.holding and not self.machine.ticking() and not self.cpu.rate
                 and not self.cpu.sr & m68k.INTERRUPT_MASK):
             with self.yielding():
                 self.process.events.nap(to_next_tick() / 60 + 2 * m68k.SETTLE)
-        self.spun_from = self.cpu_time()
 
     def _call_os_patch(self, addr: int, word: int, ret: int) -> None:
         """What the OS trap dispatcher does for a patched trap, on the stack
@@ -1147,6 +1562,28 @@ class Runner:
         """Call a Pascal routine in 68k code: args are (code, value) pairs
         as in trapdefs.  Registers come back as they were."""
         cpu, mem = self.cpu, self.mem
+        if getattr(self, "cpu_type", "m68k") == "ppc":
+            # A PPC guest calling back into its own code (an AE handler,
+            # a dialog filter, a grow-zone proc): run the routine nested
+            # on the PPC core, arguments in r3.. as the PPC convention
+            # has them.  addr may be a routine descriptor (a UPP), whose
+            # entry and TOC the descriptor parse supplies.
+            from ..ppc.imports import call_ppc_routine, parse_routine_descriptor_entry
+            entry, toc = parse_routine_descriptor_entry(self, addr)
+            values = [value for _code, value in args]
+            got = call_ppc_routine(self, cpu, entry, toc, values)
+            if result:
+                size = dispatch.SIZES.get(result, 4)
+                if size == 1:
+                    got = got & 0xFF
+                    got = got - 0x100 if got >= 0x80 else got
+                elif size == 2:
+                    got &= 0xFFFF
+                    got = got - 0x10000 if got >= 0x8000 else got
+                elif size == 4:
+                    got &= 0xFFFFFFFF
+                    got = got - 0x100000000 if got >= 0x80000000 else got
+            return got
         ctx = cpu.context()
         if result:
             cpu.sp = cpu.sp - dispatch.SIZES[result]
@@ -1162,6 +1599,29 @@ class Runner:
             value = dispatch.pop_args(mem, cpu.sp, result)[0][0]
         cpu.restore(ctx)
         return value
+
+    def on_own_thread(self) -> bool:
+        """Whether the calling host thread is running the application's
+        code, with the processor held: its own thread, or a Thread Manager
+        thread's (glue_threads) while that has the processor."""
+        return self.holding and threading.get_ident() == self.thread_id
+
+    def call_grow_zone(self, proc: int, needed: int, protected: int) -> int:
+        """Call a zone's grow-zone function, FUNCTION MyGrowZone(cbNeeded:
+        Size): LongInt, for a block of needed bytes, GZRootHnd holding the
+        handle it mustn't move or purge, which GZSaveHnd returns (Inside
+        Macintosh: Memory): what it says it freed.  Only from the host thread
+        running its code (on_own_thread), and not at interrupt time; 0
+        otherwise."""
+        if not self.on_own_thread() or self.cpu.sr & m68k.INTERRUPT_MASK:
+            return 0
+        mem = self.mem
+        saved = mem.r32(lowmem.GZRootHnd)
+        mem.w32(lowmem.GZRootHnd, protected)
+        try:
+            return self.call(proc, (("l", needed),), "l")
+        finally:
+            mem.w32(lowmem.GZRootHnd, saved)
 
     def call_with(self, addr: int, **regs: int) -> int:
         """Call 68k code that takes its arguments in registers, a0=pb and
@@ -1189,42 +1649,46 @@ class Runner:
         if vector == m68k.HALT:             # STOP: nothing to do until an interrupt
             cpu.pc = pc + 4
             return
-        if pc & ADDRESS_MASK == self.machine.return_stub:
+        if pc & self.mem.system.addr_mask == self.machine.return_stub:
             raise SystemError68k(3, "returned through a callback that wasn't called")
         returns = self.machine.os_patch_returns
-        if pc & ADDRESS_MASK in returns:
-            self._os_patch_returned(pc & ADDRESS_MASK == returns[0])
+        if pc & self.mem.system.addr_mask in returns:
+            self._os_patch_returned(pc & self.mem.system.addr_mask == returns[0])
             return
-        if pc & ADDRESS_MASK == self.machine.io_done:
+        if pc & self.mem.system.addr_mask == self.machine.io_done:
             glue_devices.io_done(self)
             return
-        if pc & ADDRESS_MASK == self.machine.rd_data:
+        if pc & self.mem.system.addr_mask == self.machine.rd_data:
             glue_sony.rd_data(self)
             return
-        if pc & ADDRESS_MASK == self.machine.rd_addr:
+        if pc & self.mem.system.addr_mask == self.machine.rd_addr:
             glue_sony.rd_addr(self)
             return
-        if pc & ADDRESS_MASK == self.machine.adr_disk:
+        if pc & self.mem.system.addr_mask == self.machine.adr_disk:
             glue_sony.adr_disk(self)
             return
-        n, odd = divmod((pc & ADDRESS_MASK) - self.machine.sony_routines, 2)
+        n, odd = divmod((pc & self.mem.system.addr_mask) - self.machine.sony_routines, 2)
         if 0 <= n < len(glue_sony.ROUTINES) and not odd:
             glue_sony.ROUTINES[n][1](self)
             return
-        if pc & ADDRESS_MASK == self.machine.te_do_text:
+        if pc & self.mem.system.addr_mask == self.machine.te_do_text:
             glue_textedit.do_text(self)
             return
-        if pc & ADDRESS_MASK == self.machine.crsr_task:
+        if pc & self.mem.system.addr_mask == self.machine.crsr_task:
             # Called by a program that has moved the mouse by RawMouse
             # and set CrsrNew, as the clock calls it each tick.
             self.system.input.tick()
             cpu.pc = cpu.pop32()
             return
-        if pc & ADDRESS_MASK == self.machine.a_line:
+        if pc & self.mem.system.addr_mask == self.machine.a_line:
             self._vectored_trap()
             return
+        if pc & self.mem.system.addr_mask in self.machine.tick_waits:
+            self._wait_for_tick()
+            cpu.pc = pc + 2
+            return
         handler = self.mem.r32(4 * vector) if vector < 256 else 0
-        if handler & ADDRESS_MASK not in (0, self.machine.bomb_stub):
+        if handler & self.mem.system.addr_mask not in (0, self.machine.bomb_stub):
             if (m68k.TRAP_0 <= vector < m68k.TRAP_0 + 16
                     and self.mem.r16(pc) & 0xFFF0 == TRAP_WORD):
                 pc += 2                     # the core stops at a TRAP; it returns past it
@@ -1238,7 +1702,7 @@ class Runner:
                 cpu.take_exception(vector, pc, pc if vector in FORMAT_2 else None)
             return
         error_id = VECTOR_ERRORS.get(vector, 11)
-        raise SystemError68k(error_id, f"at ${pc & ADDRESS_MASK:06X}", pc & ADDRESS_MASK)
+        raise SystemError68k(error_id, f"at {self.mem.addr_str(pc)}", pc & self.mem.system.addr_mask)
 
     # =====================================================================
     # For the glue
@@ -1248,7 +1712,9 @@ class Runner:
         """Let other applications run while this one waits, and its ticks
         go on.  A task that waits at a tick keeps the processor, as with
         interrupts masked: the application's own code mustn't run under it."""
-        if self.machine.ticking():
+        if self.machine is None or self.machine.ticking():
+            # A PowerPC guest has its own CPU core and thread: waiting
+            # in its event queue blocks the thread, nothing to share.
             yield
             return
         self.machine.idle(self)
@@ -1268,7 +1734,7 @@ class Runner:
         """Inside yielding: hold the machine again to run 68k code.  If
         that fails, it stays held, as after any other trap.  The ticker,
         running the application's code at a tick, has it already."""
-        if self.machine.ticking():
+        if self.machine is None or self.machine.ticking():
             yield
             return
         self.machine.acquire(self)
@@ -1279,10 +1745,16 @@ class Runner:
 
     def unimplemented(self, name: str, word: int) -> None:
         self.unimplemented_calls[name] += 1
-        if name not in self.reported:
-            self.reported.add(name)
-            log.warning("%s: %s (trap $%04X) isn't implemented; skipped",
-                        self.process.name, name, word)
+        self.note_once(name, "%s (trap $%04X) isn't implemented; skipped", name, word)
+
+    def asked_missing(self, name: str) -> None:
+        self.missing_asked[name] += 1
+
+    def note_once(self, key: str, message: str, *args) -> None:
+        """Log message about the application the first time key comes up."""
+        if key not in self.reported:
+            self.reported.add(key)
+            log.warning("%s: " + message, self.process.name, *args)
 
     def system_error(self, error_id: int, detail: str = ""):
         raise SystemError68k(error_id, detail)
@@ -1335,9 +1807,13 @@ class Runner:
         """An EventRecord: what, message, when, where, modifiers."""
         if not p:
             return
+        mem = self.mem
+        if ev.qel:                  # PPostEvent's: as the program left its queue entry
+            ev.message, ev.when, ev.modifiers = mem.r32(ev.qel + 8), mem.r32(ev.qel + 12), \
+                mem.r16(ev.qel + 20)
+            ev.where = mem.r_point(ev.qel + 16)
         msg = ev.message
         msg = msg.addr if hasattr(msg, "addr") else int(msg or 0)
-        mem = self.mem
         mem.w16(p, ev.what)
         mem.w32(p + 2, msg)
         mem.w32(p + 6, ev.when)
@@ -1350,7 +1826,7 @@ class Runner:
         return port if isinstance(port, WindowRecord) else None
 
     def menu(self, h: int) -> MenuInfo | None:
-        return MenuInfo(self.system, h) if h and self.mem.r32(h) & ADDRESS_MASK else None
+        return MenuInfo(self.system, h) if h and self.mem.r32(h) & self.mem.system.addr_mask else None
 
     def take_mouse_up(self) -> None:
         """The mouse-up that ended a press the Toolbox tracked, out of the
@@ -1379,6 +1855,6 @@ from . import (  # noqa: E402,F401
     glue_fonts, glue_gworld, glue_help, glue_icons, glue_intl, glue_lists, glue_menucolors,
     glue_menus, glue_os, glue_palette, glue_picker, glue_pict, glue_pictinfo, glue_ppc, glue_print,
     glue_process, glue_quickdraw, glue_resources, glue_sane, glue_scrap, glue_script, glue_scsi,
-    glue_slots, glue_sony, glue_sound, glue_stdfile, glue_textedit, glue_utilities, glue_video,
-    glue_windows)
+    glue_slots, glue_sony, glue_sound, glue_stdfile, glue_textedit, glue_threads, glue_utilities,
+    glue_video, glue_windows)
 from . import controlpanel  # noqa: E402 - the host for control panels, which calls the glue
