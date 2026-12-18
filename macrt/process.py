@@ -15,15 +15,18 @@ says how big a partition to give it, and its CODE 0 how big an A5 world.
 from __future__ import annotations
 
 import itertools
+import logging
 import struct
 import threading
 import traceback
+
+log = logging.getLogger(__name__)
 from collections import deque
 from typing import TYPE_CHECKING, Callable
 
 from .m68k import segload
 from .macfile import Folder, MacFile, is_control_panel
-from .memory import ADDRESS_MASK, BusError
+from .memory import BusError
 from .resfork import InvalidForkError, open_fork
 from .toolbox import lowmem
 from .toolbox.events import EventQueue, ProcessKilled, tick_count
@@ -33,7 +36,7 @@ from .toolbox.menus import (HELP_ITEM_COUNT, MenuColors, MenuInfo, MenuList, mct
 from .toolbox.quickdraw import QD_GLOBALS_SIZE
 from .toolbox.resources import ResourceManager
 from .toolbox.system import (ALTERNATE_ROOM, APP_PARAMS, DEFAULT_PARTITION, DEFAULT_STACK,
-                             MIN_HEAP, System)
+                             MIN_HEAP, SIZE_STACK, System)
 from .toolbox.windows import WindowList
 
 if TYPE_CHECKING:
@@ -79,7 +82,8 @@ class Process:
                  partition_size: int | None = None, app: MacFile | None = None,
                  folder: Folder | None = None, page_option: int = 0,
                  memory: int | None = None, as_panel: bool = True,
-                 code0: segload.Layout | None = None, finder_info: bytes | None = None):
+                 code0: segload.Layout | None = None, finder_info: bytes | None = None,
+                 cpu_type: str = "m68k"):
         self.system = system
         self.name = name
         self.events = events
@@ -89,23 +93,45 @@ class Process:
         self.finder_info = finder_info
         self.serial_number = next(_serial_numbers)
         self.launch_ticks = tick_count()
+        self.ppc_entry_point: int | None = None
+        self.ppc_toc_base: int | None = None
+        # CFM import binding for a PowerPC guest: stub address ->
+        # ImportInfo (macrt.ppc.imports), the exit stub main returns
+        # to, and where its stack starts.
+        self.ppc_stub_map: dict = {}
+        self.ppc_exit_stub: int | None = None
+        self.ppc_trap_stub: int | None = None
+        self.ppc_stack_top: int | None = None
+        self.ppc_stack_bottom: int | None = None
+        self.ppc_import_seen: set = set()
         layout = None
         hosted = False
         if main is None:
-            # A control panel is hosted, as the Finder does, unless it's
-            # an application as well, launched as one: After Dark 3.0's
-            # file has CODE resources, and its INIT launches it.  code0 is
-            # CODE 0's layout, if the launching application has read it.
-            panel = app is not None and is_control_panel(app)
-            hosted = panel and (as_panel or not segload.has_code(app))
-            if hosted:
-                from .m68k import controlpanel
-                layout = controlpanel.LAYOUT
-            elif app is not None:
-                layout = code0 or segload.code0(app)
-            if layout is None:
-                why = segload.why_no_code(app) if app is not None else "no application"
-                raise ValueError(f"{name} has no 68k code ({why}) to run")
+            if cpu_type == "ppc":
+                # A PowerPC application: no 68k CODE resources, no A5 world.
+                # Its PEF container was loaded into guest memory by the
+                # caller; we just need a partition to run in.
+                panel = app is not None and is_control_panel(app)
+                hosted = panel and (as_panel or False)
+                if hosted:
+                    from .m68k import controlpanel
+                    layout = controlpanel.LAYOUT
+                # else: layout stays None; the PPC runner handles entry
+            else:
+                # A control panel is hosted, as the Finder does, unless it's
+                # an application as well, launched as one: After Dark 3.0's
+                # file has CODE resources, and its INIT launches it.  code0 is
+                # CODE 0's layout, if the launching application has read it.
+                panel = app is not None and is_control_panel(app)
+                hosted = panel and (as_panel or not segload.has_code(app))
+                if hosted:
+                    from .m68k import controlpanel
+                    layout = controlpanel.LAYOUT
+                elif app is not None:
+                    layout = code0 or segload.code0(app)
+                if layout is None:
+                    why = segload.why_no_code(app) if app is not None else "no application"
+                    raise ValueError(f"{name} has no 68k code ({why}) to run")
         # A negative page option, as a word, asks for the alternate screen.
         alternate = bool(page_option & 0x8000)
         self.partition = self._open_partition(partition_size, layout, memory, alternate,
@@ -114,6 +140,7 @@ class Process:
         self.world = self.partition.world
         self.world.w16(lowmem.CurPageOption, page_option)  # Launch's: < 0 for the alternate screen
         self.windows = WindowList(system, self.world)     # front to back
+        self.windows_set_up = False                       # InitWindows has been called
         self.frames_due: set[WindowRecord] = set()        # for their own WDEFs to shape and draw
         self.menus = MenuList(system, self.world)         # the menu bar, InsertMenu order
         self.menus.init(self.heap)
@@ -131,13 +158,39 @@ class Process:
         self.resources = ResourceManager(system, self.world, self.heap, folder, self.files)
         self.resources.init()
         if app is not None:
+            # A PowerPC app's resources open the same way: its CFM
+            # libraries call GetResource against this chain from the
+            # first instructions.
             refnum = self.resources.open(app)
-            if refnum < 0:
+            if __import__("os").environ.get("MACRT_PPC_TRACE"):
+                print(f"PPCRESOPEN {app.name} -> refnum={refnum} "
+                      f"err={self.resources.error} "
+                      f"maps={[m.refnum for m in self.resources.maps()]}",
+                      flush=True)
+            if refnum < 0 and cpu_type != "ppc":
                 self.files.close_all()
                 system.close_partition(self.partition)
                 raise ValueError(f"{app.name!r} has no usable resource fork "
                                  f"(error {self.resources.error})")
             self.world.w16(lowmem.CurApRefNum, refnum)
+            if cpu_type == "ppc":
+                # Discover Appearance Manager theme assets ('thme'/'THEM')
+                # in the application's resource fork so apps that gate on
+                # Gestalt('appr') can query the current theme.
+                from ..appearance import discover_theme_assets
+                try:
+                    discovered = discover_theme_assets(self.resources)
+                    if discovered:
+                        names = ", ".join(
+                            f"{a.rtype}:{a.rid}({a.name})" for a in discovered
+                        )
+                        log.info(
+                            "%s: discovered Appearance theme assets: %s",
+                            self.name, names,
+                        )
+                except Exception:
+                    log.warning("%s: Appearance theme discovery failed",
+                                self.name, exc_info=True)
         self.hidden = False
         self.faulted = False                        # its records broke the GUI; it's being stopped
         self.notifications: set[int] = set()        # NMRecs installed (NMInstall)
@@ -148,6 +201,7 @@ class Process:
         # it wants; -1's, the application's own default palette.
         self.palettes: dict[int, tuple[int, int]] = {}
         self.last_bar: MenuBarWidget | None = None  # where HiliteMenu applies
+        self.menu_choice = 0                        # what MenuChoice returns
         # Its cursor's shape (macrt.toolbox.cursors), the one the display
         # was last told to show, and whether it's obscured till the mouse moves.
         self.cursor = None
@@ -155,7 +209,11 @@ class Process:
         self.cursor_obscured = False
         self.thread: threading.Thread | None = None
         self.runner: Runner | None = None
-        if layout is not None:
+        if cpu_type == "ppc":
+            from .m68k import runtime
+            self.runner = runtime.Runner(self, None, cpu_type=cpu_type)
+            main = self.runner.main
+        elif main is None:
             from .m68k import runtime
             self.runner = runtime.Runner(self, layout)
             main = self.runner.main
@@ -185,19 +243,22 @@ class Process:
             return self.system.open_partition(self.name, DEFAULT_PARTITION + room, **world)
         # As the Finder does: the preferred size if there's room, else as
         # much as there is, as long as that's at least the minimum.  The
-        # stack comes on top: the sizes were worked out for a Mac that gave
-        # applications 8K or 24K of stack, and this one gives DEFAULT_STACK.
+        # sizes hold SIZE_STACK of stack and this Mac gives DEFAULT_STACK,
+        # so the difference comes on top, and the heap is the one the
+        # sizes leave room for.  GNU Chess Pro halves the two tables it
+        # makes until both fit; in a heap 8K bigger they fit at 160K each
+        # and leave too little for the rest of what it makes.
         # And room for the A5 world and the least heap there is: Beyond Dark
         # Castle's launcher asks for 20K.
         # (Rounding A5 and ApplLimit down to longs can take 6 bytes.)
         least = (MIN_HEAP + world.get("above_a5", APP_PARAMS)
                  + world.get("below_a5", QD_GLOBALS_SIZE) + 8)
-        preferred, minimum = (max(n, least) + DEFAULT_STACK + room for n in sizes)
+        preferred, minimum = (max(n - SIZE_STACK, least) + DEFAULT_STACK + room for n in sizes)
         free = self.system.largest_free()
         if free < minimum:
             raise MemoryError(f"{self.name} needs {sizes[1] // 1024}K of memory and "
-                              f"{DEFAULT_STACK // 1024}K for its stack, and only "
-                              f"{free // 1024}K is free")
+                              f"{(DEFAULT_STACK - SIZE_STACK) // 1024}K more for its stack, "
+                              f"and only {free // 1024}K is free")
         return self.system.open_partition(self.name, min(max(preferred, minimum), free),
                                           **world)
 
@@ -214,6 +275,12 @@ class Process:
 
         self.thread = threading.Thread(target=run, name=f"guest:{self.name}", daemon=True)
         self.thread.start()
+
+    def quit(self) -> None:
+        """Ask the application to stop on its own: the request ends its
+        event waits with ProcessKilled, so it stops at its next wait or
+        trap instead of wherever its code happens to be."""
+        self.events.kill()
 
     def kill(self) -> None:
         """Stop the application, wherever it is: waiting for an event,
@@ -251,9 +318,9 @@ class Process:
         """The first visible window but GhostWindow's, which Multiplan
         points at the window its formula bar is edited in: always in front
         of the sheet, never the active one."""
-        ghost = self.world.r32(lowmem.GhostWindow) & ADDRESS_MASK
+        ghost = self.world.r32(lowmem.GhostWindow) & self.system.addr_mask
         for w in self.windows:
-            if w.visible and w.addr & ADDRESS_MASK != ghost:
+            if w.visible and w.addr & self.system.addr_mask != ghost:
                 return w
         return None
 

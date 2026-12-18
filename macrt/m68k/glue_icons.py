@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import struct
 
-from ..memory import ADDRESS_MASK
 from ..toolbox.icons import (ICON_TYPES, LARGE, SELECTORS, SIZES, SMALL, SUITE_HEADER, CIcon,
                              Icon, atNone, best_size, bitmap_icon, place, suite_entries,
                              suite_icon, ttNone)
@@ -26,6 +25,22 @@ from .glue_quickdraw import _set_rgn
 paramErr = -50
 noSuchIconErr = -2582
 
+# Finder's default labels (Technote TB 535): 0 is "none", 1..7 are the
+# real labels in reverse order. Colours are 16-bit RGB, the System 7
+# Labels control panel defaults (TIL TA46445).
+LABEL_NAMES = ("", "Project 2", "Project 1", "Personal", "Cool",
+               "Work", "Hot", "Essential")
+LABEL_COLORS = (
+    (0, 0, 0),
+    (22016, 11421, 1316),    # Project 2
+    (0, 25775, 4528),        # Project 1
+    (0, 0, 54272),           # Personal
+    (577, 43860, 60159),     # Cool
+    (62167, 2134, 34028),    # Work / In Progress
+    (56683, 2242, 1698),     # Hot
+    (65535, 25738, 652),     # Essential
+)
+
 
 def _data(t, h: int) -> bytes | None:
     """What a handle holds, loading it if it's a resource that isn't in
@@ -33,11 +48,11 @@ def _data(t, h: int) -> bytes | None:
     NIL or an empty handle."""
     if not h:
         return None
-    if not t.mem.r32(h) & ADDRESS_MASK:
+    if not t.mem.r32(h) & t.mem.system.addr_mask:
         if not t.process.resources.is_resource(h):
             return None
         t.process.resources.LoadResource(h)
-        if not t.mem.r32(h) & ADDRESS_MASK:
+        if not t.mem.r32(h) & t.mem.system.addr_mask:
             return None
     return t.tb.contents(h) or None
 
@@ -83,7 +98,7 @@ def PlotIcon(t, r, h):
         # The ROM only dereferences the handle: Leisure Suit Larry's is a
         # pointer to its bits on the stack, and Icon Exchanger points the
         # System's DSAT 2's master pointer at an icon inside it.
-        data = t.mem.read(t.mem.r32(h) & ADDRESS_MASK, 128) if t.mem.r32(h) else None
+        data = t.mem.read(t.mem.r32(h) & t.mem.system.addr_mask, 128) if t.mem.r32(h) else None
     icon = bitmap_icon(data, LARGE, masked=False) if data else None
     _plot(t, t.rect(r), atNone, ttNone, icon)
 
@@ -268,6 +283,17 @@ def GetSuiteLabel(t, suite):
 
 
 @trap
+def GetLabel(t, labelNumber, labelColor, labelString):
+    """GetLabel(labelNumber, VAR labelColor, VAR labelString): OSErr."""
+    if not 0 <= labelNumber <= 7:
+        return paramErr
+    t.mem.write(labelColor, struct.pack('>3H', *LABEL_COLORS[labelNumber]))
+    name = LABEL_NAMES[labelNumber].encode('mac_roman')
+    t.mem.write(labelString, bytes([len(name)]) + name.ljust(31, b'\0'))
+    return noErr
+
+
+@trap
 def IconIDToRgn(t, rgn, r, align, rid):
     rect = t.rect(r)
     _set_rgn(t, rgn, _region(_family(_id_family(t, rid), rect), rect, align))
@@ -345,7 +371,23 @@ def GetCIcon(t, rid):
     t.mem.w32(p + ICON_MASK_BASE, p + c.mask_at)
     t.mem.w32(p + ICON_BMAP_BASE, p + c.bmap_at)
     t.mem.w32(p + ICON_DATA, pixels)
+    t.system.cicon_records[h] = c.ctab_at
     return h
+
+
+def is_cicon_record(t, h: int) -> bool:
+    """Whether h is a CIcon record GetCIcon made that DisposeCIcon hasn't
+    disposed of: still a handle, and of the size GetCIcon made it, so not
+    a master pointer a later allocation has had since."""
+    h &= t.mem.system.addr_mask
+    size = t.system.cicon_records.get(h)
+    if size is None:
+        return False
+    heap = t.system.find_heap(h)
+    if heap is not None and heap.is_handle(h) and heap.handle_size(h) == size:
+        return True
+    del t.system.cicon_records[h]
+    return False
 
 
 def _cicon(t, h: int) -> Icon | None:
@@ -379,13 +421,17 @@ def PlotCIconHandle(t, r, align, transform, h):
 
 @trap
 def DisposeCIcon(t, h):
-    if not h:
+    """The record and its two handles; as DisposeHandle does, a handle in
+    no heap is let be."""
+    t.system.cicon_records.pop(h & t.mem.system.addr_mask, None)
+    heap = t.system.find_heap(h) if h else None
+    if heap is None:
         return
-    heap = t.system.heap_of(h)
     p = heap.deref(h)
     if p:
         for field in (ICON_PMAP_TABLE, ICON_DATA):
-            sub = t.mem.r32(p + field) & ADDRESS_MASK
-            if sub:
-                t.system.heap_of(sub).dispose_handle(sub)
+            sub = t.mem.r32(p + field) & t.mem.system.addr_mask
+            sub_heap = t.system.find_heap(sub) if sub else None
+            if sub_heap is not None:
+                sub_heap.dispose_handle(sub)
     heap.dispose_handle(h)

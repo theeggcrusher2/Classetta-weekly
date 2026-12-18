@@ -24,6 +24,8 @@ forward instead), and the trackers answer blocking calls like MenuSelect.
 
 from __future__ import annotations
 
+import os
+import struct
 import sys
 import time
 import traceback
@@ -33,11 +35,11 @@ from typing import Callable
 
 from PyQt6.QtCore import QEvent, QObject, QPoint, Qt, QTimer
 from PyQt6.QtGui import QCursor, QGuiApplication, QImage, QPainter, QPixmap
-from PyQt6.QtWidgets import QApplication, QMessageBox, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QApplication, QFileDialog, QMessageBox, QVBoxLayout, QWidget
 
-from ..m68k.segload import Layout
+from ..m68k.segload import Layout, has_code
 from ..m68k.sound import WaveFile
-from ..macfile import Folder, MacFile, VolumeFolder, fonts_beside, system_on
+from ..macfile import Folder, MacFile, VolumeFolder, fonts_beside, load_volume, system_on
 from ..process import GuestMain, Process
 from ..toolbox.api import Toolbox
 from ..toolbox import cursors
@@ -57,6 +59,9 @@ from ..toolbox.types import Point, Rect
 from ..toolbox.windows import WindowRecord, describe_proc
 from . import chrome, theme
 from .bridge import GuiBridge
+from .filer import (APPLE_MENU_ID, DISK_MENU_ID, FILE_MENU_ID, SPECIAL_MENU_ID, AboutClassettaWindow,
+                    AboutWindow, ContentViewerWindow, FilerMenus, FilerOptions,
+                    FilerWindow, GetInfoWindow)
 from .keymap import key_message, modifiers_from_qt
 from .menubar import MenuBarWidget, MenuTracker, PopUpTracker
 from .tracking import BoxTracker, DragTracker, GrowTracker, Tracker
@@ -64,6 +69,90 @@ from .window import AppBarWindow, MacWindowView
 
 HOSTS = ("desktop", "screen")
 MENU_BARS = ("global", "window")
+ROW_BYTES = "row-bytes is an even number of bytes, less than 16384"
+# Where a host-folder volume writes a plain file's resource fork back:
+# the _side_path keys in macrt.toolbox.files.
+_SIDECAR_STYLES = ("._", ".AppleDouble", ".rsrc", ".rsrc/", "%")
+
+
+def row_bytes_ok(n: int) -> bool:
+    """Whether n bytes will do as DisplayConfig.row_bytes: ROW_BYTES."""
+    return not n & 1 and 0 < n < 0x4000
+
+
+def _app_pef(app: MacFile, data: bytes) -> tuple[bytes, int] | None:
+    """The application's own PEF container, as (fork, offset).
+
+    Some fat applications have no PEF of their own: their resource fork
+    carries a Plug-In For Code Fragment (type Dcmp/Ncmp/hdi2) whose
+    PEF is a *codec*, not the app's fragment. Scanning the whole fork
+    found that PEF first and loaded it as the program (MACAST Lite
+    2.1's entry became the CPPC header $AAFE0700). A PEF whose entry
+    point is the CPPC magic $AAFE0700 is a plug-in wrapper, not the
+    app's fragment, and is skipped.
+    """
+    from ..pef import (find_pef_container, PefContainer)
+
+    def _pef_entry_is_cppc(blob: bytes, roff: int) -> bool:
+        """True if the PEF at ``blob[roff:]`` has an entry point that is
+        the CPPC handle magic $AAFE0700 (a plug-in wrapper, not the
+        app's executable fragment)."""
+        try:
+            container = PefContainer(blob[roff:])
+        except Exception:
+            return True   # can't parse: treat as plug-in, skip it
+        loader = container.loader
+        if loader is None or loader.main_section is None:
+            return True
+        sections = container.sections
+        if loader.main_section >= len(sections):
+            return True
+        sec = sections[loader.main_section]
+        sec_data = container.section_image(loader.main_section)
+        if sec_data is None:
+            return True
+        mo = loader.main_offset
+        if mo + 4 > len(sec_data):
+            return True
+        entry_val = struct.unpack_from(">I", sec_data, mo)[0]
+        return entry_val == 0xAAFE0700
+
+    off = -1
+    if app.rsrc:
+        try:
+            from ..resfork import open_fork
+            from ..pef import cfrg_data_fork_offset
+            fork = open_fork(app.rsrc)
+            entry = fork.find(b"cfrg", 0)
+            if entry is not None:
+                coff = cfrg_data_fork_offset(fork.raw(entry))
+                if (coff is not None and coff + 8 <= len(data)
+                        and data[coff:coff + 8] == b"Joy!peff"
+                        and not _pef_entry_is_cppc(data, coff)):
+                    off = coff
+        except Exception:
+            pass
+    if off < 0:
+        from ..pef import find_pef_container
+        off = find_pef_container(data)
+        if off >= 0 and _pef_entry_is_cppc(data, off):
+            off = -1
+    if off < 0 and app.rsrc:
+        from ..pef import find_pef_container
+        try:
+            fork = open_fork(app.rsrc)
+            for entry in fork.entries:
+                if entry.type == b"CODE":
+                    continue
+                blob = fork.raw(entry)
+                roff = find_pef_container(blob)
+                if roff >= 0 and not _pef_entry_is_cppc(blob, roff):
+                    return blob, roff
+        except Exception:
+            pass
+    if off >= 0:
+        return data, off
+    return None
 
 
 @dataclass
@@ -81,12 +170,51 @@ class DisplayConfig:
     disks: list = field(default_factory=list)    # disk images in the drives, in order
     sound: bool = False                          # play the Mac's sound on the host's output
     record_sound: str | None = None              # and write it to this WAV file
+    boot_image: str | None = None                # a disk image to load as the boot drive
+    tree: bool = False                           # Platterdex tree/column window instead of a Filer window
+    start_time: int | None = None               # Mac seconds the guest clock starts at; None: the host's
+    save_root: str | None = None                # a content-addressed saves folder to restore at launch
+                                                # and harvest at shutdown (macrt.saves); None: none
+    prefs: str | None = None                    # a per-application preferences file (macrt.prefs)
+                                                # whose SystemVersion and Gestalt overrides apply at
+                                                # each launch; None: no preferences, no auto-bump
+    mounts: list[tuple[str, str]] = field(default_factory=list)
+                                                # (image path, "ro"|"rw") volumes mounted with --mount,
+                                                # remembered in macrt.prefs; a read-only one is locked
+                                                # against guest writes, and nothing launches from it
+    sidecar_style: str | None = None            # where a host-folder volume writes a plain file's
+                                                # resource fork back: "._" (AppleDouble beside the file,
+                                                # the default), ".AppleDouble", "namedfork"
+                                                # (..namedfork/rsrc), ".rsrc" or "%" (Executor);
+                                                # None: keep the file's detected side, else "._"
+    record: str | None = None                   # if set, every trap the guest calls is recorded
+                                                # (word, program counter, kind) to this JSONL file
+                                                # for TraceSink comparison
+    cpu_type: str = "m68k"                       # "m68k" or "ppc": which CPU engine runs the guest
+    os_version: int | None = None                # override what the guest is told its System is
 
     def __post_init__(self):
         if self.host not in HOSTS:
             raise ValueError(f"host must be one of {HOSTS}")
         if self.menu_bar not in MENU_BARS:
             raise ValueError(f"menu_bar must be one of {MENU_BARS}")
+        if self.sidecar_style is not None and self.sidecar_style not in _SIDECAR_STYLES:
+            raise ValueError(f"sidecar_style must be one of {sorted(_SIDECAR_STYLES)}")
+        # Infer cpu_type from model if not explicitly set
+        if self.model == "ppc" and self.cpu_type == "m68k":
+            self.cpu_type = "ppc"
+        if self.cpu_type not in ("m68k", "ppc"):
+            raise ValueError(f"cpu_type must be 'm68k' or 'ppc'")
+        if self.model == "ppc" and self.cpu_type != "ppc":
+            raise ValueError("the 'ppc' model requires cpu_type='ppc'")
+        if self.cpu_type == "ppc" and self.model != "ppc":
+            raise ValueError("cpu_type='ppc' requires model='ppc'")
+        if self.cpu_type not in ("m68k", "ppc"):
+            raise ValueError(f"cpu_type must be 'm68k' or 'ppc'")
+        if self.model == "ppc" and self.cpu_type != "ppc":
+            raise ValueError("the 'ppc' model requires cpu_type='ppc'")
+        if self.cpu_type == "ppc" and self.model != "ppc":
+            raise ValueError("cpu_type='ppc' requires model='ppc'")
 
 
 class InputState:
@@ -213,11 +341,19 @@ class Display(QObject):
         self.memory_sizes: dict[str, int] = {}  # files' memory sizes, as Get Info sets them
         self.views: dict[WindowRecord, MacWindowView] = {}
         self.app_bars: dict[Process, AppBarWindow] = {}
+        self.filer_windows: list[FilerWindow] = []
+        self.front_filer: FilerWindow | None = None
+        self.filer_menus = FilerMenus(self)
+        self.about_windows: list[AboutWindow] = []
+        self.info_windows: list[GetInfoWindow] = []
+        self.viewer_windows: list[ContentViewerWindow] = []
+        self.front_aux_window: AboutWindow | GetInfoWindow | ContentViewerWindow | None = None
         self.tracker: Tracker | MenuTracker | None = None
         self.body_font = theme.body_font()
         self._swallow_release = False
         self._last_clicked: QWidget | None = None
         self._shut_down = False
+        self.restarting = False    # Special > Restart: run the original command again after
         self.system_errors: list[tuple[str, int, str]] = []    # (app, ID, what happened)
         self._alerts: list[QMessageBox] = []
         self.file_dialogs: list = []              # Standard File's, open now
@@ -228,8 +364,6 @@ class Display(QObject):
         self.disk_dialogs: list = []              # which disk goes in a drive, open now
         self.color_dialogs: list = []             # the Color Picker's, open now
         self.edition_dialogs: list = []           # the Edition Manager's options, open now
-        self._router = InputRouter(self)
-        QApplication.instance().installEventFilter(self._router)
         self._app_bar_timer = QTimer(self, singleShot=True, interval=250)
         self._app_bar_timer.timeout.connect(self._update_app_bars)
 
@@ -238,8 +372,6 @@ class Display(QObject):
         self.origin = QPoint(0, 0)
         if self.config.host == "screen":
             self.size = self.config.screen_size or (640, 480)
-            self.host_window = ScreenWindow(self, self.size)
-            self.screen_widget = self.host_window.screen_widget
         else:
             avail = QGuiApplication.primaryScreen().availableGeometry()
             self.origin = avail.topLeft()
@@ -247,6 +379,9 @@ class Display(QObject):
         has_global_bar = self.config.menu_bar == "global"
         disks = self.config.disks
         disk_system = system_on(disks[0]) if disks else None
+        # The System file the emulator runs: the one asked for, or the
+        # disk's, or none when macrt's own built-in stands in for it.
+        self.running_system_file = self.config.system_file or disk_system
         self.sound = self._sound_outputs()
         self.system = System(self.size, desk_top=theme.MENU_BAR_HEIGHT if has_global_bar else 0,
                              menu_bar_height=theme.MENU_BAR_HEIGHT,
@@ -254,9 +389,71 @@ class Display(QObject):
                              disk_system=disk_system, disk_fonts=fonts_beside(disk_system),
                              speed=self.config.speed, model=self.config.model,
                              sound=self.sound, depth=self.config.depth,
-                             row_bytes=self.config.row_bytes)
+                             row_bytes=self.config.row_bytes,
+                             boot_image=self.config.boot_image,
+                             start_time=self.config.start_time,
+                             os_version=self.config.os_version)
+        # For PowerPC models, create a PPC CPU core alongside the 68k system.
+        # The PPC CPU shares the same guest RAM but executes PPC code.
+        self.ppc_cpu = None
+        if self.config.model == "ppc":
+            from ..ppc.cpu import CPU as PPC_CPU
+            self.ppc_cpu = PPC_CPU(self.system.mem)
+            print("macrt: PowerPC CPU core created")
         for disk in disks:
-            self.system.files.mount_folder(VolumeFolder(disk))
+            self.system.files.mount_folder(VolumeFolder(disk),
+                                           sidecar_style=self.config.sidecar_style)
+        # The title's saved files, restored over the volumes before anything
+        # launches; harvested again at shutdown (flush_saves).  A store that
+        # can't be read leaves the machine as it was, noted, not failed.
+        self.saves = None
+        if self.config.save_root:
+            from ..saves import SaveStore
+            self.saves = SaveStore(self.config.save_root)
+            try:
+                restored = self.saves.restore(self.system.files)
+            except Exception:  # noqa: BLE001 - saves are kept or not; the machine runs either way
+                traceback.print_exc()
+                print(f"macrt: could not restore saves from {self.config.save_root}; "
+                      "continuing without them", file=sys.stderr)
+                self.saves = None
+            else:
+                if restored:
+                    print(f"macrt: restored {restored} saved file(s) from "
+                          f"{self.config.save_root}")
+        # Per-application preferences (macrt.prefs), if a file was named:
+        # read once here, applied at each launch (launch), and the file an
+        # auto-bumped SystemVersion is written back to.  A file that can't
+        # be read leaves the machine as it was, noted, not failed.
+        self.prefs = None
+        self._system_bumped = False
+        if self.config.prefs:
+            from ..prefs import Prefs
+            self.prefs = Prefs.load(self.config.prefs)
+            for error in self.prefs.errors:
+                print(f"macrt: ignoring preference line: {error}", file=sys.stderr)
+        # Remembered / CLI mounts (macrt.prefs [MountedImages] and --mount*).
+        # A read-only mount is locked against guest writes; nothing launches
+        # from a mounted volume (that refusal happens in demo.open_targets).
+        for image, mode in self.config.mounts:
+            try:
+                volume = self.system.files.mount_folder(VolumeFolder(load_volume(image)))
+            except Exception as e:  # noqa: BLE001 - one bad mount must not stop the rest
+                print(f"macrt: could not mount {image}: {e}", file=sys.stderr)
+                continue
+            if mode == "ro":
+                volume.locked = True
+                print(f"macrt: mounted {image} read-only and locked")
+            else:
+                print(f"macrt: mounted {image} read-write")
+        # The window and the application-wide filter come once nothing
+        # above can fail: left behind for the garbage collector, the window
+        # is destroyed under the filter, and that takes the host down.
+        if self.config.host == "screen":
+            self.host_window = ScreenWindow(self, self.size)
+            self.screen_widget = self.host_window.screen_widget
+        self._router = InputRouter(self)
+        QApplication.instance().installEventFilter(self._router)
         self.system.screen.order = lambda: self.processes
         if self.screen_widget is not None:
             self.screen_widget.mirror = self.system.screen
@@ -291,8 +488,80 @@ class Display(QObject):
         if self.global_bar is not None:
             self.global_bar.show()
 
+    def _apply_preferences(self, app: MacFile):
+        """Put app's preferences (macrt.prefs) in force: its SystemVersion
+        and Gestalt overrides, for as long as it runs.  The state before
+        and after, for _restore_preferences to undo; None when the title
+        has no preferences that change anything."""
+        if self.prefs is None:
+            return None
+        try:
+            rsrc = app.rsrc or b""
+        except Exception:  # noqa: BLE001 - an unreadable fork matches no CRC rule
+            rsrc = b""
+        settings = self.prefs.for_app(app.type, app.creator, rsrc, self.system.version)
+        if settings.version is None and not settings.gestalt:
+            return None
+        with self.system.lock:
+            before = (self.system.version, dict(self.system.gestalt_overrides))
+            if settings.version is not None:
+                self.system.version = settings.version
+            if settings.gestalt:
+                self.system.gestalt_overrides = dict(settings.gestalt)
+            after = (self.system.version, dict(self.system.gestalt_overrides))
+        from ..prefs import format_version
+        notes = []
+        if settings.version is not None:
+            notes.append(f"System {format_version(settings.version)}")
+        if settings.gestalt:
+            notes.append(f"{len(settings.gestalt)} Gestalt override(s)")
+        print(f"macrt: {app.name}: preferences in force: {', '.join(notes)}")
+        return before, after
+
+    def _restore_preferences(self, applied) -> None:
+        """Undo _apply_preferences when its application exits — unless a
+        later launch has since put its own in force (then that one owns
+        the machine's answers, and this restore stands down)."""
+        if not applied:
+            return
+        before, after = applied
+        with self.system.lock:
+            if (self.system.version, self.system.gestalt_overrides) == after:
+                self.system.version, self.system.gestalt_overrides = before
+
+    def require_system_version(self, proc: Process, required: int) -> bool:
+        """An alert of proc's application says it requires System
+        `required` (macrt.prefs.required_version_in).  When that is a
+        system macrt can honestly report and newer than the one in
+        force: write it into the application's preferences section,
+        mark this display for restart, and shut down so the caller
+        relaunches with the same operands and the new version in
+        force.  True when a restart was arranged."""
+        from ..prefs import BUMP_MAX, format_version, set_system_version
+        if self.prefs is None or self._system_bumped or getattr(proc, "app", None) is None:
+            return False
+        if not 0 < required <= BUMP_MAX or required <= self.system.version:
+            return False
+        app = proc.app
+        try:
+            set_system_version(self.config.prefs, app.type, app.creator, required)
+        except OSError as e:
+            print(f"macrt: {app.name} requires System {format_version(required)}, but "
+                  f"{self.config.prefs} could not be written ({e}); not restarting",
+                  file=sys.stderr)
+            return False
+        self._system_bumped = True
+        with self.system.lock:
+            self.system.version = required
+        self.restarting = True
+        print(f"macrt: {app.name} requires System {format_version(required)}: saved to "
+              f"{self.config.prefs} and restarting")
+        self.bridge.post(lambda: self.shutdown(quit_app=False))
+        return True
+
     def launch(self, name: str, main: GuestMain | None, app: MacFile | None = None,
                folder: Folder | None = None, trace: bool = False,
+               record: str | None = None,
                page_option: int = 0, memory: int | None = None,
                as_panel: bool = True, code0: Layout | None = None,
                finder_info: bytes | None = None) -> Process:
@@ -311,12 +580,98 @@ class Display(QObject):
             if memory:
                 self.memory_sizes[app.key] = memory
             memory = self.memory_sizes.get(app.key)
-        proc = Process(self.system, name, main,
-                       EventQueue(lambda: (self.input.mac_pos, self.input.modifiers)),
-                       app=app, folder=folder, page_option=page_option, memory=memory,
-                       as_panel=as_panel, code0=code0, finder_info=finder_info)
+        # Before the process (and its thread) exists: its preferences are
+        # in force from its first instruction, low-memory SysVersion too.
+        applied = self._apply_preferences(app) if app is not None else None
+        cpu_type = self.config.cpu_type
+        pef = None
+        if cpu_type == "ppc" and app is not None:
+            pef = _app_pef(app, bytes(app.data or b""))
+            if pef is None:
+                # A fat app with only 68k CODE runs its CODE even on a
+                # PPC model: a plugin's PEF in its resource fork is not
+                # the application's fragment to enter.
+                try:
+                    if has_code(app):
+                        cpu_type = "m68k"
+                except Exception:
+                    pass
+        try:
+            proc = Process(self.system, name, main,
+                           EventQueue(lambda: (self.system.input.position, self.input.modifiers)),
+                           app=app, folder=folder, page_option=page_option, memory=memory,
+                           as_panel=as_panel, code0=code0, finder_info=finder_info,
+                           cpu_type=cpu_type)
+        except BaseException:
+            self._restore_preferences(applied)   # never launched: nothing keeps its answers
+            raise
+        proc.prefs_applied = applied
         if proc.runner is not None:
             proc.runner.trace = trace
+            if record is not None:
+                from ..trace import TraceRecorder
+                proc.runner.recorder = TraceRecorder(record)
+        # For PPC apps, locate the PEF container (its "Joy!peff" magic may
+        # not start at byte 0 of the data fork) and load its sections into
+        # guest memory at their preferred addresses.
+        if cpu_type == "ppc" and app is not None:
+            from macrt.pef import PefContainer, PefLoader
+            from macrt.ppc.imports import build_import_space, import_space_size
+            try:
+                if pef is None:
+                    print("macrt: no PEF container in data fork")
+                else:
+                    data, off = pef
+                    container = PefContainer(data[off:])
+                    mem = self.system.mem
+                    loader = PefLoader()
+                    # The PEF loads into one heap block of the app's
+                    # partition, the way the CFM loader allocates from
+                    # the heap: sections first (their layout fixes the
+                    # TOC), then the import region, then stack room.
+                    # (A fixed low address would land inside the heap
+                    # and overwrite the resource map and allocations
+                    # Process already made there.)
+                    symbols = container.imported_symbols()
+                    _, span = loader.layout(container, 0)
+                    span += import_space_size(symbols) + 16
+                    block = proc.heap.new_ptr(span, clear=True)
+                    if not block:
+                        # Some PPC apps' SIZE partition is smaller than
+                        # their PEF (BBEdit 4.0 Demo: 1000K preferred,
+                        # 1245K of PEF; HyperCard Player similar).  On a
+                        # real Mac the CFM loader still loads them, so
+                        # fall back to temporary memory's zone, which
+                        # grows toward the top of RAM.
+                        zone = self.system.temp_heap()
+                        block = zone.new_ptr(span, clear=True)
+                        if block:
+                            proc.ppc_pef_zone_block = (zone, block)
+                    if not block:
+                        raise ValueError("no room in the heap for the PEF")
+                    base = (block + 15) & ~15
+                    layout, sections_end = loader.layout(container, base)
+                    toc_base = loader.toc_base(container, layout)
+                    space = build_import_space(mem, symbols, toc_base,
+                                               sections_end)
+                    loaded = loader.load(container, mem, space.values, base)
+                    proc.ppc_stub_map = space.stub_map
+                    proc.ppc_imports = {i.name: i for i in space.infos}
+                    proc.ppc_exit_stub = space.exit_stub
+                    proc.ppc_trap_stub = space.trap_stub
+                    proc.ppc_entry_point = loaded.entry_pc or None
+                    proc.ppc_toc_base = loaded.toc_base
+                    # The guest stack is the partition stack area
+                    # (ApplLimit..CurStackBase), not room in the PEF
+                    # block: expandable by the guest's SetApplLimit and
+                    # not charged against the heap the PEF loads into.
+                    proc.ppc_stack_top = proc.partition.stack_base & ~15
+                    proc.ppc_stack_bottom = proc.heap.limit
+                    print(f"macrt: PPC PEF loaded entry={loaded.entry_pc:#x} "
+                          f"toc={loaded.toc_base} imports={len(space.values)} "
+                          f"sections={len(container.sections)}")
+            except Exception as e:
+                print(f"macrt: could not load PEF: {e}")
         self.launch_order.append(proc)
         self.processes.append(proc)
         self.switch_to(proc)
@@ -338,40 +693,78 @@ class Display(QObject):
             return str(e)
 
     def _sound_outputs(self) -> list:
-        """Where the Mac's speaker goes: the host's sound output, a WAV file."""
+        """Where the Mac's speaker goes: the host's sound output (Qt, or
+        ALSA via aplay as a fallback), a WAV file.  Each output is an
+        AudioBackend: frame(samples), queue_stereo_samples(samples),
+        stop()."""
         outputs: list = []
         if self.config.sound:
             from .audio import HostSpeaker      # only now: QtMultimedia has its say as it loads
             speaker = HostSpeaker.open(self)
             if speaker is not None:
                 outputs.append(speaker)
+            else:
+                # No Qt audio device: fall back to ALSA via aplay, pure
+                # Python, no third-party C extensions.  Silent if aplay
+                # isn't available either.
+                from ..audio import AlsaAudioBackend
+                alsa = AlsaAudioBackend()
+                if alsa.available:
+                    outputs.append(alsa)
         if self.config.record_sound:
             outputs.append(WaveFile(self.config.record_sound))
         return outputs
 
+    def flush_saves(self) -> None:
+        """Harvest the saves: flush every volume's changed files to their
+        stores, then persist what moved into the save folder (and remove
+        saves the guest deleted).  Never raises: a save that can't be kept
+        is noted, and the rest of shutdown goes on."""
+        if self.saves is None:
+            return
+        try:
+            fs = self.system.files
+            with fs.lock:
+                for vol in list(fs.volumes):
+                    try:
+                        fs.flush_volume(vol)
+                    except Exception:  # noqa: BLE001 - one volume's flush mustn't stop the rest
+                        traceback.print_exc()
+            self.saves.sync(fs)
+        except Exception:  # noqa: BLE001 - see above: noted, not fatal
+            traceback.print_exc()
+
     def shutdown(self, quit_app: bool = True) -> None:
+        """Close every window, ask each application to quit, and only
+        then let the Qt application go.  An application whose quit
+        raises must not keep the rest of the sequence from happening."""
         if self._shut_down:
             return
         self._shut_down = True
         self.bridge.closed = True
-        self.system.screen.close()
-        for out in self.sound:
-            out.close()
-        if self.tracker is not None:
-            self.tracker.cancel()
-        for proc in self.processes:
-            proc.kill()
-        app = QApplication.instance()
-        app.removeEventFilter(self._router)
-        self._app_bar_timer.stop()
-        widgets = [*self.views.values(), *self.app_bars.values(), self.global_bar,
-                   self.host_window, *self._alerts, *self.file_dialogs,
+        widgets = [*self.views.values(), *self.app_bars.values(), *self.filer_windows,
+                   *self.about_windows, *self.info_windows, *self.viewer_windows,
+                   self.global_bar, self.host_window, *self._alerts, *self.file_dialogs,
                    *self.print_dialogs, *self.disk_dialogs, *self.color_dialogs,
                    *self.edition_dialogs]
         for w in widgets:
             if w is not None:
                 w.hide()
                 w.deleteLater()
+        self.system.screen.close()
+        for out in self.sound:
+            out.close()
+        if self.tracker is not None:
+            self.tracker.cancel()
+        app = QApplication.instance()
+        app.removeEventFilter(self._router)
+        self._app_bar_timer.stop()
+        for proc in list(self.processes):
+            try:
+                proc.quit()
+            except Exception:  # noqa: BLE001 - one app's failure must not skip the rest
+                traceback.print_exc()
+        self.flush_saves()          # after the quits: an app may save on its way out
         if quit_app:
             app.quit()
 
@@ -438,6 +831,52 @@ class Display(QObject):
         self._alerts.append(box)
         box.show()
 
+    def ask_choice(self, title: str, text: str,
+                   choices: list[tuple[str, Callable[[], None]]],
+                   detail: str = "") -> QMessageBox:
+        """A host question with one button per choice, shown as show_alert
+        shows an alert and recorded beside them; the button pressed calls
+        its callable, and every other way of dismissing it (Cancel, the
+        close box, Escape) keeps the Cancel semantics: none of the
+        callables run, so nothing happens."""
+        if self._shut_down:
+            return None
+        box = QMessageBox(QMessageBox.Icon.Question, title, text,
+                          QMessageBox.StandardButton.Cancel, self.host_window)
+        if detail:
+            box.setDetailedText(detail)
+        box.setWindowModality(Qt.WindowModality.NonModal)
+        box.finished.connect(lambda _: self._alert_closed(box))
+        for label, answered in choices:
+            button = box.addButton(label, QMessageBox.ButtonRole.AcceptRole)
+            button.clicked.connect(lambda _=None, a=answered: a())
+        self._alerts.append(box)
+        box.show()
+        return box
+
+    def ask_question(self, title: str, text: str, answered: Callable[[bool], None],
+                     detail: str = "") -> QMessageBox:
+        """A host question with Yes and No, shown as show_alert shows an
+        alert and recorded beside them; `answered` gets which button the
+        user pressed.  Dismissing it without pressing either (the
+        shutdown's dismiss) answers neither way, so nothing runs."""
+        if self._shut_down:
+            return None
+        box = QMessageBox(QMessageBox.Icon.Question, title, text,
+                          QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                          self.host_window)
+        if detail:
+            box.setDetailedText(detail)
+        box.setWindowModality(Qt.WindowModality.NonModal)
+        box.finished.connect(lambda _: self._alert_closed(box))
+        box.button(QMessageBox.StandardButton.Yes).clicked.connect(
+            lambda _: answered(True))
+        box.button(QMessageBox.StandardButton.No).clicked.connect(
+            lambda _: answered(False))
+        self._alerts.append(box)
+        box.show()
+        return box
+
     def dismiss_alerts(self) -> None:
         """OK every host alert that's up, as the user would."""
         for box in list(self._alerts):
@@ -446,12 +885,13 @@ class Display(QObject):
     def _alert_closed(self, box: QMessageBox) -> None:
         if box in self._alerts:
             self._alerts.remove(box)
-        if not self._alerts and not self.processes:
+        if not self._alerts and not self.processes and not self.filer_windows:
             self.shutdown()             # the last app crashed; its alert kept the display up
 
     def _process_exited(self, proc: Process) -> None:
         if proc not in self.processes:
             return
+        self._restore_preferences(getattr(proc, "prefs_applied", None))
         if self.tracker is not None and self.tracker.owner is proc:
             self.tracker.cancel()                   # nothing waits for it now
         was_front = self.front_process is proc
@@ -460,6 +900,14 @@ class Display(QObject):
         with self.system.lock:
             proc.windows.clear()
             proc.close()
+            pef_zone_block = getattr(proc, "ppc_pef_zone_block", None)
+            if pef_zone_block is not None:
+                zone, pef_block = pef_zone_block
+                zone.dispose_ptr(pef_block)
+                proc.ppc_pef_zone_block = None
+        recorder = getattr(proc.runner, "recorder", None) if proc.runner is not None else None
+        if recorder is not None:
+            recorder.save()             # the trap trace this process made
         bar = self.app_bars.pop(proc, None)
         if bar is not None:
             self._retire(bar)
@@ -469,8 +917,10 @@ class Display(QObject):
         if self._obscured is proc:
             self._obscured = None
         if not self.processes:
-            if not self._alerts:
+            if not self._alerts and not self.filer_windows:
                 self.shutdown()
+            else:
+                self.refresh_bars()         # the Filer windows carry on without it
             return
         if was_front:
             self.switch_to(self.processes[0], force=True)
@@ -529,6 +979,26 @@ class Display(QObject):
         w, h = self.size
         return Rect(self.desk_top + t + 3, l + 3, h - b - s - 3, w - r - s - 3)
 
+    def place_aux_window(self, win, over: FilerWindow | None = None) -> None:
+        """Centre `win` on `over` in Mac coordinates — or on the screen when
+        there is none — and keep it on the screen: its top is never behind
+        the menu bar, and a window too tall for the space below the bar
+        keeps its bottom while that keeps the top below the bar."""
+        screen = self.screen_bounds
+        if over is not None:
+            o = over.mac_origin()
+            v = o.v + (over.height() - win.height()) // 2
+            h = o.h + (over.width() - win.width()) // 2
+        else:
+            v = self.desk_top + (screen.bottom - self.desk_top - win.height()) // 2
+            h = (screen.right - win.width()) // 2
+        bottom_keep = screen.bottom - 8 - win.height()
+        # A window taller than the desk clips at the bottom; one taller than
+        # the screen clips at the bottom too — never at the bar.
+        v = min(max(v, self.desk_top), max(self.desk_top, bottom_keep))
+        h = min(max(h, 4), max(4, screen.right - 8 - win.width()))
+        win.place(Point(v, h))
+
     # =====================================================================
     # Processes
     # =====================================================================
@@ -542,8 +1012,13 @@ class Display(QObject):
     def switch_to(self, proc: Process, force: bool = False) -> None:
         """Make proc the front process, like clicking its window under MultiFinder."""
         old = self.front_process
-        if proc not in self.processes or (old is proc and not force):
+        if proc not in self.processes or (old is proc and not force and self.front_filer is None):
             return                      # an app that has just quit can't come forward
+        if self.front_filer is not None:
+            self.filer_front(None)      # an application is coming forward
+        else:
+            # No Filer window was front; an application is coming forward.
+            self.front_aux_window = None
         self.processes.remove(proc)
         self.processes.insert(0, proc)
         if proc.hidden:
@@ -556,7 +1031,7 @@ class Display(QObject):
                 self.sync(fw)
                 old.events.post_activate(fw, False)
             old.events.post(EventRecord(osEvt, suspendResumeMessage << 24, 0,
-                                        self.input.mac_pos, self.input.modifiers))
+                                        self.system.input.position, self.input.modifiers))
         fw = proc.front_window()
         if fw is not None and not fw.hilited:
             fw.hilited = True
@@ -565,9 +1040,16 @@ class Display(QObject):
         message = (suspendResumeMessage << 24) | resumeFlag
         if needs_converting(proc.system, proc.world, self.bridge):
             message |= convertClipboard
-        proc.events.post(EventRecord(osEvt, message, 0, self.input.mac_pos, self.input.modifiers))
+        proc.events.post(EventRecord(osEvt, message, 0, self.system.input.position,
+                                     self.input.modifiers))
         self.restack()
         self.focus(fw)
+        if fw is not None:
+            view = self.views.get(fw)
+            if view is not None:
+                view.raise_()
+                if view.isWindow():
+                    view.activateWindow()
         self.refresh_bars()
         self._show_cursor(proc)
 
@@ -598,6 +1080,10 @@ class Display(QObject):
             self.global_bar.raise_()
 
     def focus(self, rec: WindowRecord | None) -> None:
+        """Give the keyboard to rec's window: an application's, which takes
+        the menu bar from a Filer window that had it."""
+        if rec is not None and self.front_filer is not None:
+            self.filer_front(None)
         if self.screen_widget is not None:
             self.screen_widget.setFocus()
         elif rec is not None and rec in self.views and self.views[rec].isVisible():
@@ -623,12 +1109,141 @@ class Display(QObject):
         self._retire(view)
         self._app_bar_timer.start()
 
-    def _retire(self, widget: MacWindowView | AppBarWindow) -> None:
-        """Hide a window view or bar window for good, first ending any
-        tracking that's using it."""
+    def open_filer(self, volume, path: tuple[str, ...] = (),
+                    options: FilerOptions | None = None) -> FilerWindow:
+        """A Filer window over one folder of a disk image or host folder, or the one
+        already open there: brought to the front instead."""
+        for win in self.filer_windows:
+            if win.volume is volume and win.path == path:
+                win.raise_()
+                win.activateWindow()
+                win.show()
+                self.filer_front(win)
+                return win
+        win = None
+        if self.config.tree:
+            try:
+                from .tree_filer import TreeFilerWindow
+            except ImportError as e:      # Platterdex not installed: browse classically
+                print(f"macrt: --tree unavailable ({e}); using a Filer window",
+                      file=sys.stderr)
+            else:
+                win = TreeFilerWindow(self, volume, path, options,
+                                      parent=self.screen_widget)
+        if win is None:
+            win = FilerWindow(self, volume, path, options, parent=self.screen_widget)
+        self.filer_windows.append(win)
+        i = len(self.filer_windows) - 1
+        w, h = self.size
+        x = min(400 + 26 * i, max(4, w - win.width() - 8))
+        y = min(self.desk_top + 70 + 26 * i, max(self.desk_top, h - win.height() - 8))
+        win.place(Point(y, x))
+        win.show()
+        if win.isWindow():
+            win.activateWindow()
+        else:
+            win.tree.setFocus()
+        self.filer_front(win)
+        return win
+
+    def filer_front(self, win: FilerWindow | None) -> None:
+        """Make win the Filer's frontmost window, or none: while one is
+        frontmost the bar shows the Filer's menus instead of a process's."""
+        if win is not None and win not in self.filer_windows:
+            return
+        # No About, Get Info or Viewer window is frontmost together with the
+        # Filer.  It is raised above them below; lowering the auxiliary
+        # windows is not an option — on the host's desktop that buries them
+        # behind every other window instead of merely behind the Filer.
+        self.front_aux_window = None
+        if win is self.front_filer:
+            return
+
+        old_filer = self.front_filer
+        old_process = self.front_process
+        self.front_filer = win
+
+        # If showing the Filer, hide the front app
+        if win is not None:
+            win.raise_()
+            if win.isWindow():
+                win.activateWindow()
+            else:
+                win.tree.setFocus()
+            # Hide the front process if it exists
+            if old_process is not None:
+                fw = old_process.front_window()
+                if fw is not None and fw.hilited:
+                    fw.hilited = False
+                    self.sync(fw)
+                    old_process.events.post_activate(fw, False)
+                old_process.events.post(EventRecord(osEvt, suspendResumeMessage << 24, 0,
+                                                    self.input.mac_pos, self.input.modifiers))
+        # If hiding the Filer, show the front process
+        else:
+            # The application coming forward is raised by switch_to()'s
+            # restack(); the Filer's own windows are not to be buried —
+            # on the host's desktop that puts them behind every window,
+            # instead of merely behind the application's.
+            if old_process is not None and old_process not in self.processes:
+                # Process might have been quit
+                pass
+            elif old_process is not None and old_process is not self.front_process:
+                self.switch_to(old_process)
+        
+        self.refresh_bars()
+
+    def filer_blurred(self, win: FilerWindow, new: QWidget | None) -> None:
+        """A Filer window has lost the focus.  It is frontmost no more only
+        if what took it is an application's window: the desk, the menu bar,
+        a host alert and the Filer's own windows are all still its own, and
+        only an application taking the keyboard gives the bar back."""
+        if self.front_filer is not win:
+            return
+        w = new
+        while w is not None and not isinstance(w, (MacWindowView, AppBarWindow)):
+            w = w.parentWidget()
+        if w is not None:
+            self.filer_front(None)
+
+    def close_filer(self, win: FilerWindow) -> None:
+        """Close a Filer window.  With no applications left running and
+        no Filer windows open, macrt quits: they were all that was up."""
+        if win not in self.filer_windows:
+            return
+        self.filer_windows.remove(win)
+        
+        # Eject/unmount volume if applicable (skip Macintosh HD boot volume and subfolder windows)
+        vol = getattr(win, "volume", None)
+        path = getattr(win, "path", ())
+        if isinstance(vol, VolumeFolder) and not path:
+            image_name = vol.volume.name
+            # Find and unmount in FileSystem if not boot volume
+            fs = self.system.files
+            for v in list(fs.volumes):
+                if v.name == image_name and v is not fs.boot:
+                    try:
+                        fs.unmount(v)
+                        # Clean up cache in macfile
+                        from .. import macfile
+                        macfile._evict_volume(str(v.store.source) if hasattr(v.store, "source") and v.store.source else "")
+                    except Exception:
+                        pass
+        
+        self._retire(win)
+        if self.front_filer is win:
+            self.front_filer = self.filer_windows[-1] if self.filer_windows else None
+            self.refresh_bars()
+        if not self.processes and not self._alerts and not self.filer_windows:
+            self.shutdown()
+
+    def _retire(self, widget: MacWindowView | AppBarWindow | FilerWindow) -> None:
+        """Hide a window view, bar window or Filer window for good,
+        first ending any tracking that's using it."""
         t = self.tracker
         tracked = getattr(t, "view", None) or getattr(t, "widget", None)
-        if tracked is widget or (isinstance(t, MenuTracker) and t.bar is widget.bar):
+        if tracked is widget or (isinstance(t, MenuTracker)
+                                 and getattr(widget, "bar", None) is t.bar):
             t.cancel()
         widget.hide()
         widget.deleteLater()
@@ -752,6 +1367,8 @@ class Display(QObject):
 
     def track_menu(self, proc: Process, pt: Point, ask=None) -> Future | int:
         bar = self.bar_at(pt) or self.default_bar(proc)
+        if os.environ.get("MACRT_MENU_DEBUG"):
+            print(f"MENUDBG track_menu pt={pt} bar={bar} barproc={getattr(bar,'process',None)} proc={proc} down={self.input.down} gpos={self.input.global_pos}", file=sys.stderr, flush=True)
         if bar is None or bar.process is not proc:
             return 0
         proc.last_bar = bar
@@ -774,10 +1391,12 @@ class Display(QObject):
     # =====================================================================
     # Menu bars
     # =====================================================================
-    def bars_for(self, proc: Process) -> list[MenuBarWidget]:
+    def bars_for(self, proc: Process | FilerMenus) -> list[MenuBarWidget]:
         bars = []
         if self.global_bar is not None and self.global_bar.process is proc:
             bars.append(self.global_bar)
+        if proc is self.filer_menus:
+            return bars             # Filer windows all share the one bar
         for rec in proc.windows:
             view = self.views.get(rec)
             if view is not None and view.bar is not None:
@@ -786,9 +1405,11 @@ class Display(QObject):
             bars.append(self.app_bars[proc].bar)
         return bars
 
-    def default_bar(self, proc: Process) -> MenuBarWidget | None:
+    def default_bar(self, proc: Process | FilerMenus) -> MenuBarWidget | None:
         if self.global_bar is not None:
             return self.global_bar if self.global_bar.process is proc else None
+        if proc is self.filer_menus:
+            return None             # Filer windows share the one bar, above
         # A dialog in front has no bar of its own; use the next window's.
         for rec in proc.windows:
             view = self.views.get(rec)
@@ -828,7 +1449,8 @@ class Display(QObject):
     def refresh_bars(self) -> None:
         self._sync_application_menu()
         if self.global_bar is not None:
-            self.global_bar.process = self.front_process
+            self.global_bar.process = (self.filer_menus if self.front_filer is not None
+                                       else self.front_process)
             self.global_bar.update()
         for view in self.views.values():
             if view.bar is not None:
@@ -836,6 +1458,98 @@ class Display(QObject):
         for bar in self.app_bars.values():
             bar.relayout()
         self._app_bar_timer.start()
+
+    def show_about_classetta(self) -> AboutClassettaWindow:
+        win = AboutClassettaWindow(self)
+        self.about_windows.append(win)
+        self.front_aux_window = win
+        self.place_aux_window(win, self.front_filer)
+        win.show()
+        win.raise_()
+        win.activateWindow()
+        return win
+
+    def toggle_record_sound(self) -> None:
+        """File > Record Sound…: start or stop writing the Mac's sound to a
+        WAV file as it plays (--record-sound)."""
+        recording = [out for out in self.sound if isinstance(out, WaveFile)]
+        if recording:
+            for out in recording:
+                out.close()
+                self.sound.remove(out)
+            self.config.record_sound = None
+            self.show_alert(QMessageBox.Icon.Information, "Record Sound",
+                            "Stopped recording the Mac's sound.")
+            return
+        path, _ = QFileDialog.getSaveFileName(
+            self.host_window, "Record Sound", "sound.wav", "WAV files (*.wav)")
+        if not path:
+            return
+        try:
+            self.sound.append(WaveFile(path))
+        except OSError as e:
+            self.show_alert(QMessageBox.Icon.Warning, "Record Sound",
+                            f"Couldn't record to {path}: {e}")
+            return
+        self.config.record_sound = path
+        self.show_alert(QMessageBox.Icon.Information, "Record Sound",
+                        f"Recording the Mac's sound to {path}")
+
+    def filer_menu_choice(self, menu_id: int, item: int) -> None:
+        """A choice from the Filer's own menus, which no process answers."""
+        if menu_id == APPLE_MENU_ID and item == 1:
+            self.show_about_classetta()
+        elif menu_id == FILE_MENU_ID and item == 1:
+            front = self.front_filer
+            if front is not None:
+                front.open_selected()
+        elif menu_id == FILE_MENU_ID and item == 3:
+            front = self.front_filer
+            if front is not None:
+                front.get_info()
+        elif menu_id == FILE_MENU_ID and item == 4:
+            front = self.front_filer
+            if front is not None:
+                front.display_contents()
+        elif menu_id == FILE_MENU_ID and item == 5:
+            front = self.front_filer
+            if front is not None:
+                front.view_selected()
+        elif menu_id == FILE_MENU_ID and item == 6:
+            front = self.front_filer
+            if front is not None:
+                front.trace_selected()
+        elif menu_id == FILE_MENU_ID and item == 7:
+            front = self.front_filer
+            if front is not None:
+                front.set_memory()
+        elif menu_id == FILE_MENU_ID and item == 9:
+            front = self.front_filer
+            if front is not None:
+                front.save_catalog()
+        elif menu_id == FILE_MENU_ID and item == 10:
+            front = self.front_filer
+            if front is not None:
+                front.extract()
+        elif menu_id == FILE_MENU_ID and item == 11:
+            self.toggle_record_sound()
+        elif menu_id == FILE_MENU_ID and item == 13:
+            aux = self.front_aux_window
+            if aux is not None:
+                # the window the Close is for is the one on top: an
+                # auxiliary window, not the Filer behind it
+                aux.close()
+                return
+            front = self.front_filer
+            if front is not None:
+                front.close()
+        elif menu_id == DISK_MENU_ID and item >= 1:
+            self.filer_menus.disk_choice(item)
+        elif menu_id == SPECIAL_MENU_ID and item == 6:
+            self.restarting = True             # Special > Restart
+            self.shutdown()                    # the same graceful shutdown first
+        elif menu_id == SPECIAL_MENU_ID and item == 7:
+            self.shutdown()                    # Special > Shutdown
 
     def bar_image(self, proc: Process) -> QImage | None:
         """The menu bar as proc's DrawMenuBar draws it in the screen
@@ -868,21 +1582,28 @@ class Display(QObject):
         mode = self.config.application_menu
         if bar is not self.global_bar or mode == "never":
             return None
-        if mode == "auto" and len(self.processes) < 2:
+        if mode == "auto" and len(self.processes) + len(self.filer_windows) < 2:
             return None
         return Menu(kApplicationMenuID, "", self._application_items())
 
     def _application_items(self) -> list[MenuItem]:
         front = self.front_process
-        others = len(self.processes) > 1
+        # Count Filer as an application for menu visibility purposes
+        # Filer is not a Process, so we need to check separately
+        others = len(self.processes) > 1 or (len(self.processes) == 0 and self.filer_windows)
+        hide_text = f"Hide {front.name}" if front is not None else ""
         items = [
-            MenuItem(f"Hide {front.name}", enabled=others),
+            MenuItem(hide_text, enabled=others) if hide_text else MenuItem(""),
             MenuItem("Hide Others", enabled=others),
             MenuItem("Show All"),
             MenuItem("-", enabled=False),
         ]
-        items += [MenuItem(p.name, mark=checkMark if p is front else "")
+        # Add all apps (checked only if this app is front and front_filer is None)
+        items += [MenuItem(p.name, mark=checkMark if (p is front and self.front_filer is None) else "")
                   for p in self.launch_order]
+        # Add Filer if any Filer windows exist (checked if front_filer is not None)
+        if self.filer_windows:
+            items.append(MenuItem("Filer", mark=checkMark if self.front_filer is not None else ""))
         return items
 
     def _sync_application_menu(self) -> None:
@@ -916,6 +1637,8 @@ class Display(QObject):
             self.restack()
         elif item >= 5 and item - 5 < len(self.launch_order):
             self.switch_to(self.launch_order[item - 5])
+        elif self.filer_windows and item == 5 + len(self.launch_order):
+            self.filer_front(self.front_filer or self.filer_windows[0])
         self.refresh_bars()
 
     # =====================================================================
@@ -987,15 +1710,29 @@ class Display(QObject):
 
     def mouse_down(self, obj: QWidget) -> None:
         gpos = self.input.global_pos
+        if os.environ.get("MACRT_MENU_DEBUG"):
+            print(f"MENUDBG mouse_down obj={type(obj).__name__} role={obj.property('macrt_role')} gpos={gpos} mac={self.input.mac_pos} tracker={self.tracker} front={self.front_process} owner={self._owner(obj)}", file=sys.stderr, flush=True)
         if self.tracker is not None:
+            # A press in a menu that is down belongs to the menu, not to a
+            # window: the auxiliary window in front stays front.
             self.tracker.press(gpos)
             return
         owner, widget = self._owner(obj)
+        if owner is self.filer_menus:
+            # The Filer's menus, which no process waits on: the Display pulls
+            # them down and takes the pick itself, as it does the Application
+            # menu's.  The bar is not a place a window comes forward, so an
+            # auxiliary window in front stays front.
+            self._start_tracker(MenuTracker(self, widget, Future(),
+                                            self.config.sticky_menus))
+            return
+        self.front_aux_window = None
         if owner is not None and owner not in self.processes:
             # A window of an app that has quit, not yet gone from the screen.
             self._swallow_release = True
             return
-        self._last_clicked = widget
+        if owner is not None and self.front_filer is not None:
+            self.filer_front(None)             # a click in an application's window
         if owner is not None and owner is not self.front_process:
             self.switch_to(owner)
             self._swallow_release = True
@@ -1007,7 +1744,8 @@ class Display(QObject):
             return
         proc = self.front_process
         if proc is not None:
-            proc.events.post(EventRecord(mouseDown, 0, 0, self.input.mac_pos, self.input.modifiers))
+            proc.events.post(EventRecord(mouseDown, 0, 0, self.system.input.position,
+                                         self.input.modifiers))
 
     def mouse_up(self) -> None:
         try:
@@ -1020,7 +1758,7 @@ class Display(QObject):
                 return
             proc = self.front_process
             if proc is not None:
-                proc.events.post(EventRecord(mouseUp, 0, 0, self.input.mac_pos,
+                proc.events.post(EventRecord(mouseUp, 0, 0, self.system.input.position,
                                              self.input.modifiers))
             clicked = self._last_clicked
             if (self.screen_widget is None and isinstance(clicked, MacWindowView)
@@ -1049,7 +1787,37 @@ class Display(QObject):
         if state != Qt.ApplicationState.ApplicationActive:
             self.system.input.release()
 
-    def key_event(self, ev) -> None:
+    def _filer_shortcut(self, ev) -> bool:
+        """A Control key over a key equivalent of the front Filer's menus
+        gives its command, as MenuKey gives an application's: True if this
+        key was one of them."""
+        if self.front_filer is None or ev.type() != QEvent.Type.KeyPress:
+            return False
+        if self.front_aux_window is not None:
+            return False
+        if not ev.modifiers() & (Qt.KeyboardModifier.ControlModifier
+                                 | Qt.KeyboardModifier.MetaModifier):
+            return False
+        try:
+            ch = chr(ev.key())
+        except (ValueError, OverflowError):
+            return False
+        for menu in self.filer_menus.bar_menus():
+            for i, item in enumerate(menu.items, start=1):
+                if item.enabled and item.key and item.key.upper() == ch.upper():
+                    # The menu's title lights, then the choice is taken.
+                    self.hilite_menu(self.filer_menus, menu.id)
+                    QTimer.singleShot(100, lambda m=menu.id, n=i: (
+                        self.hilite_menu(self.filer_menus, 0),
+                        self.filer_menu_choice(m, n)))
+                    return True
+        return False
+
+    def key_event(self, ev) -> bool:
+        """A key for the screen or a Filer window: True when a Filer menu
+        shortcut took it, so the widget it arrived at need not see it."""
+        if os.environ.get("MACRT_MENU_DEBUG"):
+            print(f"MENUDBG key_event type={ev.type()} key={ev.key()} mods={ev.modifiers()} text={ev.text()!r} front={self.front_process} filer={self.front_filer}", file=sys.stderr, flush=True)
         self.input.modifiers = modifiers_from_qt(ev.modifiers(), self.input.down)
         self.system.input.modifiers(self.input.modifiers)
         msg = key_message(ev, self.system.model.keyboard)
@@ -1058,15 +1826,22 @@ class Display(QObject):
         if self.tracker is not None:
             if ev.key() == Qt.Key.Key_Escape and ev.type() == QEvent.Type.KeyPress:
                 self.tracker.cancel()
-            return
+            return False
+        if self._filer_shortcut(ev):
+            return True
         proc = self.front_process
-        if proc is None:
-            return
+        if proc is None or self.front_filer is not None:
+            # A Filer window is frontmost, so these keys are its own: it has
+            # commands for some and ignores the rest, rather than leave them
+            # queued for an application that is behind it.
+            return False
         if ev.type() == QEvent.Type.KeyPress:
             what = autoKey if ev.isAutoRepeat() else keyDown
         elif ev.isAutoRepeat():
-            return
+            return False
         else:
             what = keyUp
         if msg is not None:
-            proc.events.post(EventRecord(what, msg, 0, self.input.mac_pos, self.input.modifiers))
+            proc.events.post(EventRecord(what, msg, 0, self.system.input.position,
+                                         self.input.modifiers))
+        return False
