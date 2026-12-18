@@ -20,20 +20,11 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import QRectF
-from PyQt6.QtGui import QPainterPath
+from PyQt6.QtCore import QRectF, Qt
+from PyQt6.QtGui import QColor, QPainterPath
 
-from ..memory import (
-    ADDRESS_MASK,
-    BYTE,
-    INTEGER,
-    LONG,
-    LONGINT,
-    RAM,
-    RECT,
-    Codec,
-    from_mac,
-)
+from ..memory import BYTE, INTEGER, LONG, LONGINT, RAM, RECT, Codec, from_mac
+from ..appearance import current_theme, get_theme_brush
 from . import constants as k
 from .qdraw import (
     CHICAGO_SYMBOLS,
@@ -89,9 +80,14 @@ class Control:
     action = _Field(32, LONG)
     ref_con = _Field(36, LONGINT)
 
-    def __init__(self, mem: RAM, handle: int):
+    # separate storage for variant on 32 bit systems
+    # otherwise packed above address bytes on 24 bit
+    _variant = 0
+
+    def __init__(self, mem: RAM, handle: int, variant: int = 0):
         self.mem = mem
         self.handle = handle
+        self._variant = variant
 
     def __eq__(self, other) -> bool:
         return isinstance(other, Control) and other.handle == self.handle
@@ -104,7 +100,7 @@ class Control:
 
     @property
     def addr(self) -> int:
-        return self.mem.r32(self.handle) & ADDRESS_MASK
+        return self.mem.r32(self.handle) & self.mem.system.addr_mask
 
     @property
     def title(self) -> str:
@@ -112,7 +108,12 @@ class Control:
 
     @property
     def variation(self) -> int:
-        return (self.def_proc >> 24) & 0xF
+        if self.mem.system.mmu_32_bit:
+            # 32 bit: return from internal storage
+            return self._variant
+        else:
+            # 24 bit: or retrieve from the address in the visible struct in RAM
+            return (self.def_proc >> 24) & 0xF
 
     @property
     def visible(self) -> bool:
@@ -322,6 +323,28 @@ class Painter:
         """Gray out what's in r (an inactive control's title)."""
         self.fill(rect_path(r), GRAY_PAT, patBic)
 
+    def fill_color(self, path: QPainterPath, rgb: tuple[int, int, int]) -> None:
+        """Fill path with a solid RGB color, for theme backgrounds when
+        the Appearance Manager is active."""
+        from PyQt6.QtCore import Qt
+        box = path.boundingRect().toAlignedRect()
+        area = Rect(box.top(), box.left(), box.bottom() + 1, box.right() + 1)
+        with self.qd.painting(self.port, area) as painter:
+            if painter is not None:
+                painter.setBrush(QColor(*rgb))
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.fillPath(path, painter.brush())
+
+
+def _theme_bg() -> tuple[int, int, int] | None:
+    """The current theme's dialog background color, or None when no theme
+    is selected (classic System 7 look)."""
+    theme = current_theme()
+    if theme is None:
+        return None
+    rgb = get_theme_brush(1)   # kThemeBrushDialogBackgroundActive
+    return ((rgb >> 16) & 0xFF, (rgb >> 8) & 0xFF, rgb & 0xFF)
+
 
 def draw(qd: QuickDraw, port: GrafPort, c: Control, proc_id: int, part: int = 0) -> None:
     """drawCntl for CDEF 0 and 1: the control, in its hilite state, or
@@ -346,7 +369,11 @@ def _draw_button(p: Painter, c: Control) -> None:
 
     def shape(r):
         return round_rect_path(r, corner, corner)
-    p.erase(shape(r))
+    bg = _theme_bg()
+    if bg is not None:
+        p.fill_color(shape(r), bg)
+    else:
+        p.erase(shape(r))
     p.frame(shape, r)
     where = p.text(c, 0, r.inset(1, 1), centered=True)
     if not c.active:
@@ -358,14 +385,20 @@ def _draw_button(p: Painter, c: Control) -> None:
 def _draw_check(p: Painter, c: Control, kind: int, whole: bool = True) -> None:
     """A check box or radio button: drawn whole, its rect erased and its
     box and title drawn in it (Operation Tsunami's radio buttons fill a
-    frame white); otherwise its box alone, so that what's drawn over the
-    rest of its rect stays (ScreenChooser's dialog's text says what its
-    untitled check boxes are for)."""
+    frame white); otherwise, or when it has no title, its box alone, so
+    that what's drawn over the rest of its rect stays (ScreenChooser's
+    dialog's text says what its untitled check boxes are for, and Missions
+    of the Reliant's pictures, drawn before them, its radio buttons)."""
     r = c.rect
     mid = r.top + r.height // 2
     box = Rect(mid - CHECK_BOX // 2, r.left + 2, mid + CHECK_BOX // 2, r.left + 2 + CHECK_BOX)
     shape = rect_path if kind == k.checkBoxProc else oval_path
-    p.erase(rect_path(r if whole else box))
+    erase_r = rect_path(r if whole and c.title else box)
+    bg = _theme_bg()
+    if bg is not None:
+        p.fill_color(erase_r, bg)
+    else:
+        p.erase(erase_r)
     pressed = c.active and c.hilite == k.inCheckBox
     p.frame(rect_path if kind == k.checkBoxProc else oval_path, box, 2 if pressed else 1)
     if c.value:
@@ -389,20 +422,33 @@ def _draw_scroll_bar(p: Painter, c: Control) -> None:
     r = c.rect
     p.frame(rect_path, r)
     inside = r.inset(1, 1)
+    bg = _theme_bg()
     if not c.active or g.length < 2 * ARROW:
-        p.erase(rect_path(inside))
+        if bg is not None:
+            p.fill_color(rect_path(inside), bg)
+        else:
+            p.erase(rect_path(inside))
         return
     up, down = ("up", "down") if g.vertical else ("left", "right")
     for box, direction, part in ((g.up, up, k.inUpButton), (g.down, down, k.inDownButton)):
-        p.erase(rect_path(box.inset(1, 1)))
+        if bg is not None:
+            p.fill_color(rect_path(box.inset(1, 1)), bg)
+        else:
+            p.erase(rect_path(box.inset(1, 1)))
         p.frame(rect_path, box)
         p.fill(_arrow_path(box, direction, c.hilite == part))
     shaft = (g.along(ARROW, g.length - ARROW).inset(1, 0) if g.vertical
              else g.along(ARROW, g.length - ARROW).inset(0, 1))
     thumb = g.thumb
     if thumb is None:
-        p.erase(rect_path(shaft))
+        if bg is not None:
+            p.fill_color(rect_path(shaft), bg)
+        else:
+            p.erase(rect_path(shaft))
         return
     p.fill(rect_path(shaft), GRAY_PAT)
-    p.erase(rect_path(thumb.inset(1, 1)))
+    if bg is not None:
+        p.fill_color(rect_path(thumb.inset(1, 1)), bg)
+    else:
+        p.erase(rect_path(thumb.inset(1, 1)))
     p.frame(rect_path, thumb)
