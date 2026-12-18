@@ -10,6 +10,8 @@ then MenuSelect, and MenuTracker answers that call.
 
 from __future__ import annotations
 
+import os
+import sys
 import time
 from concurrent.futures import Future
 from typing import TYPE_CHECKING, Callable
@@ -62,6 +64,13 @@ _TITLE_ICONS = {kHMHelpMenuID: theme.HELP_ICON, kApplicationMenuID: theme.GENERI
 def _bitmap(rows: list[bytes], width: int) -> list[str]:
     return ["".join("#" if row[x >> 3] & 0x80 >> (x & 7) else "." for x in range(width))
             for row in rows]
+
+
+def _colour_bar(display) -> bool:
+    """The menu bar may wear colour (the rainbow Apple): the running
+    System's depth is more than 2, or --rainbow was asked for."""
+    system = getattr(display, "system", None)
+    return getattr(system, "depth", 1) > 2
 
 
 def _title_icon(menu: Menu) -> tuple[list[str], list[str]] | None:
@@ -232,7 +241,7 @@ class MenuBarWidget(QWidget):
         what a program has drawn over it."""
         img = QImage(self.width(), self.height(), QImage.Format.Format_RGB32)
         p = QPainter(img)
-        self._paint_bar(p, mono=True)
+        self._paint_bar(p, mono=not _colour_bar(self.display))
         p.end()
         return img
 
@@ -253,7 +262,9 @@ class MenuBarWidget(QWidget):
             if inverted or colors:
                 p.fillRect(cell, bg)
             if menu.is_apple:
-                rainbow = (theme.APPLE_RAINBOW if theme.RAINBOW_APPLE and not (inverted or mono)
+                rainbow = (theme.APPLE_RAINBOW if (theme.RAINBOW_APPLE
+                                                   or _colour_bar(self.display))
+                           and not (inverted or mono)
                            else None)
                 self._draw_icon(p, cell, theme.APPLE_ICON, fg, rainbow)
             elif menu.id in _TITLE_ICONS:
@@ -386,11 +397,15 @@ class Pulldown(QWidget):
         return QRect(1, 1 + (index - 1) * theme.MENU_ITEM_HEIGHT,
                      self._inner_w, theme.MENU_ITEM_HEIGHT)
 
-    def selectable_at(self, pos: QPoint) -> int:
+    def item_at(self, pos: QPoint) -> int:
+        """The item at pos, enabled or not; 0 off the items."""
         items = QRect(1, 1, self._inner_w, len(self.menu.items) * theme.MENU_ITEM_HEIGHT)
         if not items.contains(pos):
             return 0
-        index = (pos.y() - 1) // theme.MENU_ITEM_HEIGHT + 1
+        return (pos.y() - 1) // theme.MENU_ITEM_HEIGHT + 1
+
+    def selectable_at(self, pos: QPoint) -> int:
+        index = self.item_at(pos)
         return index if self.menu.selectable(index) else 0
 
     def set_hilite(self, index: int) -> None:
@@ -598,11 +613,14 @@ class MenuTracker:
         self.sub_item = 0                                   # that item
         self.blinking = False
         self.done = False
+        self.disabled = 0               # the disabled item released over (MenuChoice)
 
     # -- tracker protocol (called by Display's input router) ---------------
     def start(self) -> None:
         pos = self.display.input.global_pos
         idx = self.bar.cell_at(self.bar.mapFromGlobal(pos))
+        if os.environ.get("MACRT_MENU_DEBUG"):
+            print(f"MENUDBG tracker.start pos={pos} local={self.bar.mapFromGlobal(pos)} idx={idx} down={self.display.input.down} sticky_allowed={self.sticky_allowed} bar={self.bar} proc={self.bar.process}", file=sys.stderr, flush=True)
         if idx >= 0:
             self._open(idx)
         if not self.display.input.down:
@@ -651,6 +669,8 @@ class MenuTracker:
                 self._open_sub(item, it.submenu)
 
     def _open_sub(self, item: int, menu_id: int) -> None:
+        if os.environ.get("MACRT_MENU_DEBUG"):
+            print(f"MENUDBG open_sub item={item} menu_id={menu_id}", file=sys.stderr, flush=True)
         proc = self.bar.process
         menu = proc.menus.get(menu_id) if proc is not None else None
         if menu is None:
@@ -715,6 +735,8 @@ class MenuTracker:
             self._finish(0)
 
     def release(self, gpos: QPoint) -> None:
+        if os.environ.get("MACRT_MENU_DEBUG"):
+            print(f"MENUDBG tracker.release gpos={gpos} menu={self.menu} pulldown={self.pulldown} hilite={getattr(self.pulldown,'hilite',None)} sub={self.sub} subhilite={getattr(self.sub,'hilite',None)} sub_item={self.sub_item} submenuid={getattr(getattr(self.sub,'menu',None),'id',None)} item1={self.menu.item(1) if self.menu else None} done={self.done} blinking={self.blinking}", file=sys.stderr, flush=True)
         if self.blinking or self.done:
             return
         for pd in (self.sub, self.pulldown):
@@ -734,10 +756,22 @@ class MenuTracker:
                 and (self.sticky or quick)):
             self.sticky = True
             return
+        self.disabled = self._disabled_at(gpos)
         self._finish(0)
 
     def cancel(self) -> None:
         self._finish(0)
+
+    def _disabled_at(self, gpos: QPoint) -> int:
+        """The menu ID and number of the disabled item at gpos in a menu
+        the host draws, as MenuChoice gives them; 0 if there's none."""
+        for pd in (self.sub, self.pulldown):
+            if isinstance(pd, Pulldown) and pd.geometry().contains(gpos):
+                item = pd.item_at(pd.mapFromGlobal(gpos))
+                if item and not pd.menu.selectable(item):
+                    return (pd.menu.id & 0xFFFF) << 16 | item
+                return 0
+        return 0
 
     # -- internals ----------------------------------------------------------
     def _open(self, idx: int) -> None:
@@ -810,9 +844,17 @@ class MenuTracker:
             self._finish(0)
             self.display.application_menu_choice(item)
             return
+        if menu is not None and self.bar.process is self.display.filer_menus:
+            # The Filer's menus: no process waits on a MenuSelect, so the
+            # Display takes the choice itself.
+            self._finish(0)
+            self.display.filer_menu_choice(menu.id, item)
+            return
         self._finish((menu.id & 0xFFFF) << 16 | item if menu else 0)
 
     def _finish(self, result: int) -> None:
+        if os.environ.get("MACRT_MENU_DEBUG"):
+            print(f"MENUDBG tracker.finish result={result:#x} disabled={self.disabled:#x}", file=sys.stderr, flush=True)
         if self.done:
             return
         self.done = True
@@ -822,6 +864,8 @@ class MenuTracker:
         if result == 0:
             self.bar.set_hilite(0)
         self.display.tracker_finished(self)
+        if self.owner is not None:
+            self.owner.menu_choice = self.disabled
         if not self.future.done():
             self.future.set_result(result)
 

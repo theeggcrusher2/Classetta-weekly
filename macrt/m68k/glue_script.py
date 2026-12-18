@@ -10,7 +10,7 @@ from __future__ import annotations
 import datetime
 import struct
 
-from ..memory import ADDRESS_MASK, from_mac
+from ..memory import from_mac
 from ..toolbox import intl
 from ..toolbox import lowmem
 from ..toolbox import numformat as nf
@@ -53,6 +53,14 @@ def FontScript(t):
 @trap
 def IntlScript(t):
     return sm.smRoman
+
+
+@trap
+def InitDateCache(t, cache):
+    """The Script Manager's date cache: initialise it and report success.
+    The selector is $8204fff8 (ScriptUtil verb −8); Diary 4.1 calls it
+    while building its registration validation object."""
+    return noErr
 
 
 @trap
@@ -287,7 +295,7 @@ def PixelToChar(t, p, length, slop, x, leading_p, remaining_p, run, numer, denom
     offset, leading, remaining = sm.pixel_to_char(_text(t, p, length), slop / 65536,
                                                   x / 65536, _width(t, numer, denom))
     t.mem.w8(leading_p, 1 if leading else 0)
-    if remaining_p & ADDRESS_MASK:
+    if remaining_p & t.mem.system.addr_mask:
         t.w32(remaining_p, _fixed(remaining))
     return offset
 
@@ -343,6 +351,211 @@ def InitDateCache(t, cache):
     """The cache StringToDate and StringToTime keep their parsing tables
     in: nothing of it is used here."""
     return noErr
+
+
+# IntlTokenize's token codes (Inside Macintosh: Text, Script Manager
+# constants): the ones the grouping below names.
+(T_EMPTY, T_ALPHA, T_NUMERIC, T_NEWLINE, T_LITERAL, T_ESCAPE, T_ALTNUM,
+ T_REALNUM, T_ALTREAL, T_LEFTLIT, T_RIGHTLIT, T_WHITE) = (-1, 4, 5, 6, 9, 10, 11, 12, 13, 2, 3, 1)
+T_MINUS, T_PERIOD = 25, 46
+
+_US_FIXED = {
+    0x09: T_WHITE, 0x0A: T_NEWLINE, 0x0D: T_NEWLINE, 0x20: T_WHITE,
+    0x21: 43, 0x22: 51, 0x23: 69, 0x24: 70, 0x25: 54, 0x26: 57, 0x27: 52,
+    0x28: 16, 0x29: 17, 0x2A: 26, 0x2B: 24, 0x2C: 45, 0x2D: T_MINUS,
+    0x2E: T_PERIOD, 0x2F: 29, 0x3A: 68, 0x3B: 53, 0x3C: 31, 0x3D: 33,
+    0x3E: 32, 0x3F: 60, 0x40: 58, 0x5B: 18, 0x5C: 30, 0x5D: 19, 0x5E: 55,
+    0x5F: 56, 0x7B: 20, 0x7C: 59, 0x7D: 21, 0x7E: 44,
+}
+
+
+def _us_token_code(b: int) -> int:
+    """The US Roman 'itl4' token table's entry for one byte, for the
+    bytes macrt's synthetic 'itl4' has no token table for (its header's
+    mapOffset is 0)."""
+    if 0x30 <= b <= 0x39:
+        return T_NUMERIC
+    if 0x41 <= b <= 0x5A or 0x61 <= b <= 0x7A:
+        return T_ALPHA
+    if b in _US_FIXED:
+        return _US_FIXED[b]
+    if 0xB0 <= b <= 0xB9:
+        return T_ALTNUM
+    if b >= 0x80:
+        return T_ALPHA
+    return 0                    # tokenUnknown
+
+
+def _token_table(t, handle: int):
+    """The token table (256 bytes) of the 'itl4' the TokenBlock names,
+    by its header's mapOffset (NItl4Rec, offset 20), or None."""
+    if not handle:
+        return None
+    try:
+        p = t.mem.r32(handle) & t.mem.system.addr_mask
+        size = t.system.heap_of(handle).handle_size(handle)
+        off = t.mem.r32(p + 20)
+        if p and off and size >= off + 256:
+            return t.mem.read(p + off, 256)
+    except Exception:
+        pass
+    return None
+
+
+@trap
+def IntlTokenize(t, block_p: int):
+    """ScriptUtil verb −6 ($8204fffa): IntlTokenize (Inside Macintosh:
+    Text, Script Manager).  Diary 4.1's 'Get Number' handler tokenizes
+    text through this, with a TokenBlock whose doString/doAppend/
+    doAlphanumeric/doNest are all FALSE and whose delimiter and comment
+    codes are tokenEmpty: plain grouping of the source into runs of
+    letters, digits and blanks, punctuation singly, with the source
+    length taken from the block, not from a terminator.
+    The result codes are tokenOverflow (1) and stringOverflow (2)."""
+    def r32(at):
+        return t.mem.r32(block_p + at)
+
+    def r16s(at):
+        return t.mem.r16s(block_p + at)
+
+    source, source_len = r32(0), r32(4)
+    token_list, token_max = r32(8), r32(0xC)
+    base_count = r32(0x10) if t.mem.r8(block_p + 0x21) else 0     # doAppend
+    text = t.mem.read(source, source_len) if source and source_len else b""
+    table = _token_table(t, r32(0x40))
+
+    def code_of(b: int) -> int:
+        if table is not None:
+            v = table[b]
+            return v - 256 if v >= 128 else v
+        return _us_token_code(b)
+
+    def valid(code: int) -> bool:
+        return code >= 2        # not tokenEmpty (-1), delimPad (-2) or unknown
+
+    do_string = bool(t.mem.r8(block_p + 0x20))
+    do_alnum = bool(t.mem.r8(block_p + 0x22))
+    do_nest = bool(t.mem.r8(block_p + 0x23))
+    left_delims = [r16s(0x24 + 2 * i) for i in range(2)]
+    right_delims = [r16s(0x28 + 2 * i) for i in range(2)]
+    left_comments = [r16s(0x2C + 2 * i) for i in range(4)]
+    right_comments = [r16s(0x34 + 2 * i) for i in range(4)]
+    escape_code, decimal_code = r16s(0x3C), r16s(0x3E)
+    delim_pairs = [(l, r) for l, r in zip(left_delims, right_delims)
+                   if valid(l) and valid(r)]
+
+    DIGRAPHS = {(31, 33): 34, (32, 33): 36, (33, 33): 38, (68, 33): 39,
+                (31, 32): 41, (43, 33): 42}         # <= >= == := <> !=
+    tokens = []                                     # (code, offset, length)
+    i, n = 0, len(text)
+    while i < n:
+        code = code_of(text[i])
+        pair = next((k for k, (l, _r) in enumerate(delim_pairs) if code == l), None)
+        if pair is not None:                        # a quoted literal
+            tokens.append((T_LEFTLIT, i, 1))
+            i += 1
+            start = i
+            while i < n and code_of(text[i]) != delim_pairs[pair][1]:
+                if valid(escape_code) and code_of(text[i]) == escape_code and i + 1 < n:
+                    if i > start:
+                        tokens.append((T_LITERAL, start, i - start))
+                    tokens.append((T_ESCAPE, i, 1))
+                    tokens.append((code_of(text[i + 1]), i + 1, 1))
+                    i += 2
+                    start = i
+                else:
+                    i += 1
+            if i > start:
+                tokens.append((T_LITERAL, start, i - start))
+            if i < n:
+                tokens.append((T_RIGHTLIT, i, 1))
+                i += 1
+            continue
+        comment = next((k for k in range(4)
+                        if valid(left_comments[k]) and code == left_comments[k]
+                        and any(valid(c) for c in right_comments)), None)
+        if comment is not None:                     # a comment: passed over
+            depth = 1
+            i += 1
+            while i < n and depth:
+                c = code_of(text[i])
+                if c == left_comments[comment] and do_nest:
+                    depth += 1
+                elif c in right_comments and valid(c):
+                    depth -= 1
+                    if not depth:
+                        i += 1
+                        break
+                i += 1
+            continue
+        start = i
+        if code == T_ALPHA or (do_alnum and code in (T_NUMERIC, T_ALTNUM, T_REALNUM, T_ALTREAL)):
+            i += 1
+            while i < n and (code_of(text[i]) == T_ALPHA or
+                             (do_alnum and code_of(text[i]) in (T_NUMERIC, T_ALTNUM))):
+                i += 1
+            tokens.append((T_ALPHA, start, i - start))
+        elif code in (T_NUMERIC, T_ALTNUM):
+            i += 1
+            while i < n and code_of(text[i]) == code:
+                i += 1
+            real = T_REALNUM if code == T_NUMERIC else T_ALTREAL
+            if valid(decimal_code) and i < n and code_of(text[i]) == decimal_code:
+                i += 1                                # the decimal point follows digits
+                while i < n and code_of(text[i]) == code:
+                    i += 1
+                tokens.append((real, start, i - start))
+            else:
+                tokens.append((code, start, i - start))
+        elif code == T_WHITE:
+            i += 1
+            while i < n and code_of(text[i]) == T_WHITE:
+                i += 1
+            tokens.append((T_WHITE, start, i - start))
+        elif code == T_EMPTY:                       # first byte of a 2-byte char
+            tokens.append((T_ALPHA, start, min(2, n - start)))
+            i += 2
+        elif i + 1 < n and (code, code_of(text[i + 1])) in DIGRAPHS:
+            tokens.append((DIGRAPHS[(code, code_of(text[i + 1]))], start, 2))
+            i += 2
+        else:
+            tokens.append((code, start, 1))
+            i += 1
+
+    room = max(0, token_max - base_count)
+    result = 1 if len(tokens) > room else 0
+    strings = bytearray()
+    string_positions = []
+    if do_string:
+        str_base = r32(0x1C) if t.mem.r8(block_p + 0x21) else 0
+        str_max = r32(0x18)
+        for code, off, length in tokens:
+            raw = bytearray(text[off:off + length])
+            if code in (T_ALTNUM, T_ALTREAL):
+                raw = bytearray((c - 0xB0 + 0x30) if 0xB0 <= c <= 0xB9 else c for c in raw)
+            if valid(decimal_code):
+                raw = bytearray((0x2E if code_of(c) == decimal_code else c) for c in raw)
+            entry = bytes([len(raw)]) + bytes(raw) + b"\0"
+            if len(entry) % 2:
+                entry += b"\0"
+            string_positions.append(r32(0x14) + str_base + len(strings))
+            strings += entry
+        if str_base + len(strings) > str_max:
+            result = 2
+            strings = strings[:max(0, str_max - str_base)]
+            t.mem.write(r32(0x14) + str_base, bytes(strings)) if strings else None
+        else:
+            t.mem.write(r32(0x14) + str_base, bytes(strings))
+        t.mem.w32(block_p + 0x1C, str_base + len(strings))
+    for k, (code, off, length) in enumerate(tokens[:room]):
+        at = token_list + (base_count + k) * 14
+        t.mem.w16(at, code)
+        t.mem.w32(at + 2, source + off)
+        t.mem.w32(at + 6, length)
+        t.mem.w32(at + 10, string_positions[k] if do_string and k < len(string_positions)
+                  and string_positions[k] < r32(0x14) + r32(0x18) else 0)
+    t.mem.w32(block_p + 0x10, base_count + min(len(tokens), room))
+    return result
 
 
 def _parsed(t, parsed, used_p: int, date_p: int, fields: tuple[int, ...]) -> int:
