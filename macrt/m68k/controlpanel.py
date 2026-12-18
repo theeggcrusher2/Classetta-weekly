@@ -48,13 +48,14 @@ import logging
 import struct
 from collections import deque
 
-from ..memory import ADDRESS_MASK
+from ..resfork import COMPRESSED_TAG, open_fork
 from ..toolbox import constants as k
 from ..toolbox import lowmem
+from ..toolbox.memmgr import LOCKED, RESOURCE
 from ..toolbox.quickdraw import QD_GLOBALS_SIZE, QD_GRAY
-from ..toolbox.system import APP_PARAMS
+from ..toolbox.system import APP_PARAMS, TrapPatch
 from ..toolbox.types import Rect
-from . import dispatch, glue_desk, glue_dialogs, glue_os
+from . import decompressors, dispatch, glue_desk, glue_dialogs, glue_os
 from .runtime import SystemError68k
 from .segload import ENTRY, Layout
 
@@ -81,6 +82,88 @@ EDITS = {1: undoDev, 3: cutDev, 4: copyDev, 5: pasteDev, 6: clearDev}
 SLEEP = 10                  # ticks between null events, for TextEdit's caret and nulDev
 EVENT, WINDOW, ITEM, RECT, TEXT = 0, 16, 20, 24, 32      # the host's own block
 BLOCK = TEXT + 256
+
+
+def run_boot_inits(t) -> None:
+    """The INITs a Mac runs as it starts up (IM IV, "Initialization
+    Resources"), run at the first 68k application's launch, in its
+    thread, as a panel's own INITs run when it opens: each 'INIT'
+    resource of the System file, in ID order, then each 'INIT' resource
+    of each extension file in the Extensions folder, in the folder's
+    order.  Each is called with its handle in A0, the registers kept, as
+    at startup; its code is read into the system heap, where the trap
+    patches it installs stay for the applications after.  One that stops
+    with a system error is left out as if it hadn't been loaded.  Once
+    only: a Mac starts up once, however many applications follow."""
+    system = t.system
+    with system.lock:
+        if system.boot_inits_done:
+            return
+        system.boot_inits_done = True
+    jobs: list[tuple[str, bytes, bytes | None]] = []
+    for e in sorted(system.sys_map.entries(b"INIT"), key=lambda e: e.id):
+        data = system.resources.peek("INIT", e.id)
+        if data:
+            jobs.append((f"the System file's INIT {e.id}", data, None))
+    folder = system.files.system_folder
+    ext = folder.child("Extensions") if folder is not None else None
+    if ext is not None:
+        for node in ext.items():
+            if node.is_dir or node.type != b"INIT":
+                continue
+            raw_fork = bytes(node.fork(True))
+            try:
+                fork = open_fork(raw_fork)
+            except Exception as e:                        # noqa: BLE001 - one bad file stops no startup
+                log.warning("%s: its resources can't be read (%s); going on without it",
+                            node.name, e)
+                continue
+            for e in sorted((e for e in fork.entries if e.type == b"INIT"),
+                            key=lambda e: e.id):
+                jobs.append((f"{node.name}'s INIT {e.id}", fork.raw(e), raw_fork))
+    if not jobs:
+        return
+    mem = t.mem
+    a5 = t.process.partition.a5
+    for label, data, fork in jobs:
+        if data[:4] == COMPRESSED_TAG:
+            # Compressed as System 7.5's are: expand it by its 'dcmp',
+            # the extension file's own if it has one, else the System's.
+            expanded = decompressors.expand(t, data, fork) or decompressors.expand(t, data)
+            if expanded is None:
+                log.warning("%s: its 'dcmp' can't expand it; going on without it", label)
+                continue
+            data = expanded
+        h = system.sys_heap.new_handle_with(data)
+        if not h:
+            log.warning("%s: no room in the system heap for its INIT; going on without it",
+                        label)
+            continue
+        system.sys_heap.set_state(h, LOCKED | RESOURCE)
+        system.sys_heap.lock(h)
+        ctx, patches, current_a5 = t.cpu.context(), dict(t.patches), mem.r32(lowmem.CurrentA5)
+        gestalt = dict(system.gestalt_procs)
+        requests = set(t.process.notifications), list(t.process.responses_due)
+        try:
+            t.call_for(system.sys_heap.deref(h), (), a0=h)
+        except SystemError68k as e:
+            log.warning("%s stopped (%s); going on without it", label, e)
+            t.cpu.restore(ctx)
+            t.patches.clear()
+            t.patches.update(patches)
+            system.gestalt_procs.clear()
+            system.gestalt_procs.update(gestalt)
+            mem.w32(lowmem.CurrentA5, current_a5)
+            t.process.notifications = requests[0]
+            t.process.responses_due = deque(requests[1])
+            system.sys_heap.dispose_handle(h)
+        t.process.partition.a5, t.process.partition.left_a5 = a5, 0
+    part = t.process.partition
+    system.init_patches.update(
+        (key, TrapPatch(addr=at.addr, owner=at.owner, prev=at.prev, permanent=True))
+        for key, at in t.patches.items()
+        if not part.start <= (at.addr & mem.system.addr_mask) < part.end)
+    glue_os.respond(t)
 
 
 def run(t) -> None:
@@ -271,8 +354,10 @@ class Host:
         self.extension += [(p, p + n) for heap, was in zip(heaps, before)
                            for p, n in heap.blocks().items() if p not in was]
         part = t.process.partition
-        t.system.init_patches.update((key, at) for key, at in t.patches.items()
-                                     if not part.start <= at & ADDRESS_MASK < part.end)
+        t.system.init_patches.update(
+            (key, TrapPatch(addr=at.addr, owner=at.owner, prev=at.prev, permanent=True))
+            for key, at in t.patches.items()
+            if not part.start <= (at.addr & t.mem.system.addr_mask) < part.end)
         # The Notification Manager's requests made as the Mac starts up are
         # answered as its event mechanism begins.
         glue_os.respond(t)

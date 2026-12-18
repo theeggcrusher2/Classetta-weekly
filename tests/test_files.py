@@ -14,15 +14,21 @@ import pytest
 import rsrcfork
 
 import builders
-from builders import SYNC, binhex, gcr_sector, mfs_image, moof_image
+from builders import (
+    SYNC, HFSPlusFile, HFSPlusFolder, binhex, gcr_sector, hfs_plus_image, hfs_wrapper, mfs_image,
+    moof_image,
+)
 from macrt import moof
 from macrt.macfile import (
-    HostFolder, MacFile, MemoryFolder, VolumeFolder, is_control_panel, is_disk_image, load_file,
-    load_volume, open_application, open_applications, open_disks, volume_files,
+    ArchiveFolder, HostFolder, MacFile, MemoryFolder, VolumeFolder, archive_file,
+    list_folder,
+    is_control_panel,
+    is_disk_image, load_file, load_volume, open_application, open_applications,
+    open_disks, volume_files, image_kind,
 )
 from macrt.resfork import (
-    InvalidForkError, Resource, build_fork, is_fork, read_fork, resLocked, resPurgeable,
-    restype,
+    DecompressError, InvalidForkError, Resource, build_fork, decompress, is_fork, read_fork,
+    resCompressed, resLocked, resPurgeable, restype,
 )
 from macrt.ui.display import Display, DisplayConfig
 
@@ -77,6 +83,27 @@ def test_empty_fork_and_garbage():
     assert is_fork(FORK) and not is_fork(b"hello" * 100)
     with pytest.raises(InvalidForkError):
         read_fork(FORK[:300])
+
+
+def _dcmp0(stream: bytes, size: int) -> bytes:
+    """A resource compressed with 'dcmp' 0: the header, then the stream."""
+    return (b"\xa8\x9f\x65\x72" + struct.pack(">HBBI", 18, 8, 1, size)
+            + struct.pack(">BBhxx", 0x80, 0, 0) + stream)
+
+
+def test_compressed_resources_expand_up_to_their_length():
+    """A literal of four bytes, then the end marker; what follows it
+    is left alone once the four bytes have come (MacBrickout 3.1's
+    segments end with a byte more), but not when they haven't."""
+    stream = b"\x02ABCD\xff"
+    assert decompress(_dcmp0(stream, 4)) == b"ABCD"
+    assert decompress(_dcmp0(stream + b"\xff", 4)) == b"ABCD"
+    with pytest.raises(DecompressError):
+        decompress(_dcmp0(stream + b"\xff", 6))
+    with pytest.raises(DecompressError):
+        decompress(_dcmp0(b"\x02AB", 4))
+    fork = build_fork([Resource(b"CODE", 1, _dcmp0(stream + b"\xff", 4), None, resCompressed)])
+    assert [(r.data, r.attrs) for r in read_fork(fork)] == [(b"ABCD", 0)]
 
 
 def _map_at(fork):
@@ -222,6 +249,29 @@ def test_apple_double_odd_cases(tmp_path):
     (tmp_path / "%Ex").write_bytes(apple_single({2: FORK, 9: finder_info()}, double=True))
     g = HostFolder(tmp_path).find("Ex")
     assert (g.name, g.rsrc, g.type) == ("Ex", FORK, b"APPL")
+
+
+def test_apple_double_with_a_data_entry_past_its_end_keeps_its_resource_fork(tmp_path):
+    # Some writers (unar's among them) put a data-fork entry in the
+    # AppleDouble header whose span runs past the sidecar's end: it
+    # describes the file beside it, not bytes in this one.  Rejecting
+    # the whole sidecar for it left the resource fork empty and the
+    # segment loader reporting CODE 1 missing (error 15).
+    entries = [(1, 0, 999999), (2, None, len(FORK)), (9, None, len(finder_info()))]
+    head = struct.pack(">II16sH", 0x00051607, 0x00020000, b"", len(entries))
+    body = FORK + finder_info()
+    at = len(head) + 12 * len(entries)
+    descs, off = b"", at
+    for eid, where, length in entries:
+        if where is None:
+            where, off = off, off + length
+        descs += struct.pack(">III", eid, where, length)
+    (tmp_path / "App").write_bytes(b"data fork")
+    (tmp_path / "._App").write_bytes(head + descs + body)
+    f = load_file(tmp_path / "App")
+    assert (f.data, f.rsrc, f.type, f.creator) == (b"data fork", FORK, b"APPL", b"TEST")
+    assert [g.name for g in HostFolder(tmp_path).files()] == ["App"]
+    assert HostFolder(tmp_path).find("App").rsrc == FORK
 
 
 def test_basilisk_and_executor_side_files(tmp_path):
@@ -734,6 +784,17 @@ def test_a_partitioned_hard_disk_image(tmp_path):
     assert open_application(img).key == "Test Disk:Games:Test App"
 
 
+def test_a_partition_map_with_no_driver_descriptor_map(tmp_path):
+    # A CD-ROM image whose block 0 is empty: its map is still at block 1.
+    disk = bytearray(partitioned(hfs_image(), start=96))
+    disk[:512] = bytes(512)
+    img = _write(tmp_path / "cd.iso", bytes(disk))
+    assert is_disk_image(img.read_bytes())
+    assert open_application(img).key == "Test Disk:Games:Test App"
+    disk[512:514] = b"\0\0"            # and with no map, there's no volume
+    assert not is_disk_image(bytes(disk))
+
+
 def test_a_damaged_disk_image(tmp_path):
     junk = bytearray(64 * 1024)
     junk[1024:1026] = b"BD"
@@ -743,6 +804,142 @@ def test_a_damaged_disk_image(tmp_path):
     lucky = bytearray(macbinary("Lucky", bytes(2000), FORK))
     lucky[1024:1026] = b"BD"
     assert open_application(_write(tmp_path / "lucky.bin", bytes(lucky))).rsrc == FORK
+
+
+def test_an_iso_9660_disc(tmp_path):
+    """A CD image with only an ISO 9660 volume, a PC's or one with no Mac
+    volume beside it, opens as a disc of the files its directories hold;
+    this one holds none, so there is nothing to launch from it."""
+    disc = bytes(16 * 2048) + b"\x01CD001\x01" + bytes(2041) + b"\xffCD001\x01" + bytes(2041)
+    img = _write(tmp_path / "pc.iso", disc)
+    assert list(volume_files(load_volume(img))) == []
+    with pytest.raises(ValueError, match="pc.iso holds 0 applications"):
+        open_application(img)
+
+
+def raw_cd(disc, mode):
+    """An image of a CD's whole 2352-byte sectors (ECMA-130): each its sync,
+    its header and then 2048 bytes of the disc, after an 8-byte subheader
+    in a mode 2 sector."""
+    sync, sub = b"\x00" + b"\xff" * 10 + b"\x00", bytes(8 if mode == 2 else 0)
+    return b"".join((sync + bytes([0, 2, n // 2048 % 75, mode]) + sub + disc[n:n + 2048])
+                    .ljust(2352, b"\0") for n in range(0, len(disc), 2048))
+
+
+def test_a_raw_cd_image(tmp_path):
+    """An image that keeps a CD's sectors whole: the disc is the data in
+    them, and it's mounted as a CD whatever the image is called."""
+    disc = partitioned(hfs_image(), start=96)
+    for mode in (1, 2):
+        img = _write(tmp_path / f"mode{mode}.bin", raw_cd(disc, mode))
+        assert is_disk_image(img.read_bytes())
+        assert load_volume(img).disk.sectors == disc
+        apps, (volume,) = open_disks([img])
+        assert [f.key for f in apps] == ["Test Disk:Games:Test App"] and volume.cdrom
+    # a bare ISO 9660 disc inside a raw CD image: the files its directories
+    # hold are there to browse; this one holds none, so nothing launches
+    iso = bytes(16 * 2048) + b"\x01CD001\x01" + bytes(2041) + b"\xffCD001\x01" + bytes(2041)
+    img = _write(tmp_path / "pc.bin", raw_cd(iso, 1))
+    assert is_disk_image(img.read_bytes())
+    assert list(volume_files(load_volume(img))) == []
+    with pytest.raises(ValueError, match="pc.bin holds 0 applications"):
+        open_application(img)
+
+
+# -- HFS Plus -----------------------------------------------------------------
+WHEN = 0xB3BA1C00                           # in 1999, in seconds since 1904
+
+
+def local(when):
+    """An HFS Plus date, in GMT, in local time."""
+    return when + time.localtime(when - 2082844800).tm_gmtoff
+
+
+def hfs_plus(*more, **kw):
+    return hfs_plus_image("Plus Disk", [
+        HFSPlusFolder(16, 2, "Games", crdate=WHEN),
+        HFSPlusFile(17, 16, "Test App", b"APPL", b"TEST", b"d", FORK, finder_flags=0x2100,
+                    where=(40, 60), crdate=WHEN, mddate=WHEN + 60),
+        HFSPlusFile(18, 16, "Test Prefs", b"pref", b"TEST", rsrc=FORK, flags=1),
+        HFSPlusFile(19, 2, "Desktop DB", b"BTFL", b"DMGR", data=bytes(600)),
+        *more], crdate=WHEN, **kw)
+
+
+@pytest.mark.parametrize("block_size, node_size", [(512, 512), (4096, 4096)])
+def test_hfs_plus_volume(block_size, node_size):
+    img = hfs_plus(block_size=block_size, node_size=node_size, mddate=WHEN + 120)
+    assert is_disk_image(img)
+    vol = load_volume(img)
+    assert vol.name == "Plus Disk" and list(vol) == ["Games"]      # no Desktop DB
+    files = {f.key: f for f in volume_files(vol)}
+    app = files["Plus Disk:Games:Test App"]
+    assert (app.rsrc, app.data, app.type, app.creator, app.flags) == (
+        FORK, b"d", b"APPL", b"TEST", 0x2100)
+    assert app.folder.find("test prefs").type == b"pref"
+    node = vol["Games"]["Test App"]
+    assert (node.y, node.x, node.locked) == (40, 60, False)
+    assert vol["Games"]["Test Prefs"].locked
+    # Its dates are in GMT, made local as an HFS disk keeps them; but not
+    # the volume's creation date, which the volume header keeps in local time.
+    assert (node.crdate, node.mddate) == (local(WHEN), local(WHEN + 60))
+    assert vol["Games"].crdate == local(WHEN) and vol.crdate == WHEN
+    assert (vol.mddate, vol.bkdate) == (local(WHEN + 120), 0)
+
+
+def test_hfs_plus_names_as_the_mac_has_them():
+    """Unicode names: the ones Mac Roman can't spell, the ones with a ':'
+    (a pathname separator) or one the folder already has, become '?' and
+    are given their catalog node ID after a '#', as the volume does."""
+    vol = load_volume(hfs_plus(
+        HFSPlusFile(20, 2, "Cafe\u0301"),                  # decomposed, as HFS Plus keeps it
+        HFSPlusFile(21, 2, "\u65e5\u672c"),
+        HFSPlusFile(22, 2, "A Name Far Too Long For An HFS Disk"),
+        HFSPlusFile(23, 2, "Read Me"),
+        HFSPlusFile(24, 2, "READ ME"),                     # HFSX tells them apart
+        HFSPlusFile(25, 2, "a:b"), signature=b"HX"))
+    assert sorted(vol) == sorted(["Games", "Caf\u00e9", "??#15", "A Name Far Too Long For An HFS Disk",
+                                  "Read Me", "READ ME#18", "a?b#19"])
+    assert all(len(name) <= 31 or name == "A Name Far Too Long For An HFS Disk"
+               for name in vol)      # a spellable long name is kept whole
+
+
+def test_hfs_plus_fork_in_many_extents():
+    """A fork in more than eight extents has the rest in the extents
+    overflow file; one that says there are more where there are none is
+    a damaged disk."""
+    big = bytes(range(256)) * 40                            # 20 blocks, an extent each
+    img = hfs_plus(HFSPlusFile(20, 2, "Big", data=big, rsrc=big[::-1]), extent_blocks=1)
+    big_file = load_volume(img)["Big"]
+    assert (big_file.data, big_file.rsrc) == (big, big[::-1])
+    damaged = bytearray(img)
+    rec = damaged.find(struct.pack(">HBxII", 10, 0, 20, 8))  # the data fork's first overflow
+    damaged[rec + 4:rec + 8] = struct.pack(">I", 99)         # now another file's
+    with pytest.raises(ValueError, match="extents end"):
+        load_volume(bytes(damaged))
+
+
+def test_hfs_plus_hard_links_are_the_files_they_link_to():
+    hidden = "\0\0\0\0HFS+ Private Data"
+    vol = load_volume(hfs_plus(
+        HFSPlusFolder(30, 2, hidden),
+        HFSPlusFile(31, 30, "iNode123", b"APPL", b"LINK", b"linked", FORK),
+        HFSPlusFile(32, 16, "Alias App", b"hlnk", b"hfs+", special=123),
+        HFSPlusFile(33, 2, "Dangling", b"hlnk", b"hfs+", special=7)))
+    assert hidden not in vol
+    linked = vol["Games"]["Alias App"]
+    assert (linked.type, linked.creator, linked.data, linked.rsrc) == (
+        b"APPL", b"LINK", b"linked", FORK)
+    assert vol["Dangling"].type == b"hlnk"                  # links to nothing: itself
+
+
+def test_hfs_plus_in_an_hfs_wrapper_on_a_partitioned_disk(tmp_path):
+    """The HFS wrapper's MDB says where the HFS Plus volume in it is."""
+    wrapped = hfs_wrapper(hfs_plus(block_size=4096, node_size=4096))
+    for img in (wrapped, partitioned(wrapped, start=96)):
+        assert is_disk_image(img)
+        assert load_volume(img)["Games"]["Test App"].rsrc == FORK
+    disk = _write(tmp_path / "plus.img", partitioned(wrapped, start=96))
+    assert open_application(disk).key == "Plus Disk:Games:Test App"
 
 
 # -- what the command line opens ---------------------------------------------
@@ -805,7 +1002,8 @@ def test_several_applications_at_once(tmp_path):
     assert [f.name for f in apps] == ["Lone", "Two", "One"]
     assert apps[1].key == "Two Apps:Two"
     with pytest.raises(ValueError, match="2 applications"):
-        open_applications([lone, two])
+        open_applications([two])
+    assert [f.name for f in open_applications([lone, two])] == ["Lone"]   # with its disk
     with pytest.raises(ValueError, match="nothing called 'Three' on two.img"):
         open_applications([two], ["Three"])
     with pytest.raises(ValueError, match="no.* disk image|none here"):
@@ -826,6 +1024,17 @@ def test_a_disk_of_documents_goes_in_a_drive(tmp_path, qapp):
     assert [f.name for f in apps] == ["Lone"] and [d.name for d in disks] == ["Disk 2"]
     with pytest.raises(ValueError, match="0 applications"):
         open_disks([two])
+    # With an application file, an image with one of its own is its disk
+    # too, as a CD is for a copy of its program on the host.
+    disc = machfs.Volume()
+    disc.name = "Disc"
+    g = machfs.File()
+    g.type, g.rsrc = b"APPL", bytearray(FORK)
+    disc["Disc's Own"] = g
+    cd = _write(tmp_path / "disc.img", disc.write(400 * 1024))
+    apps, disks = open_disks([lone, cd])
+    assert [f.name for f in apps] == ["Lone"] and [d.name for d in disks] == ["Disc"]
+    assert [f.name for f in open_disks([cd])[0]] == ["Disc's Own"]
     # With names, an image none of them is on is a disk of documents.
     v = machfs.Volume()
     v.name = "Apps"
@@ -904,6 +1113,98 @@ def test_archives_are_refused(tmp_path):
     (tmp_path / "game.zip").write_bytes(b"PK\x03\x04" + bytes(100))
     with pytest.raises(ValueError, match="zip archive"):
         open_application(tmp_path / "game.zip")
+    (tmp_path / "Game.rar").write_bytes(b"Rar!\x1a\x07\x00" + bytes(100))
+    # RAR is in macextract's registry, so it passes through like
+    # bzip2, xz and the rest: no archive refusal here; launching one
+    # is refused downstream, and the Filer can browse it.
+    rar_file = open_application(tmp_path / "Game.rar")
+    assert rar_file.data.startswith(b"Rar!")
+    # SpaceSaver is in macextract's registry too, so it passes through
+    # the same way.
+    hdr = bytearray(84)
+    hdr[:8] = b"SIT!DFD3"
+    struct.pack_into(">I", hdr, 8, 3)
+    struct.pack_into(">I", hdr, 12, 84)
+    struct.pack_into(">III", hdr, 20, 9, 9, 84)
+    ssaved = bytes(hdr) + b"payload!!"
+    (tmp_path / "Packed.sit").write_bytes(ssaved)
+    ss_file = open_application(tmp_path / "Packed.sit")
+    assert ss_file.data.startswith(b"SIT!DFD3")
+
+
+def test_archive_file_browses_a_spacesaver(tmp_path):
+    # A SpaceSaver archive opens as a Filer listing whose one entry keeps
+    # the host file's name — the format compresses in situ, so there is
+    # no other name to give it — and its data fork round-trips.
+    payload = b"payload!!"
+    hdr = bytearray(84)
+    hdr[:8] = b"SIT!DFD3"
+    struct.pack_into(">I", hdr, 8, 3)
+    struct.pack_into(">I", hdr, 12, 84)
+    struct.pack_into(">III", hdr, 20, len(payload), len(payload), 84)
+    hdr[52:56] = b"TEXT"
+    hdr[56:60] = b"ttxt"
+    (tmp_path / "Packed.sit").write_bytes(bytes(hdr) + payload)
+
+    folder = archive_file(tmp_path / "Packed.sit")
+    assert isinstance(folder, ArchiveFolder)
+    assert folder.name == "Packed.sit"
+    entries = folder.files()
+    assert [f.name for f in entries] == ["Packed.sit"]
+    f = entries[0]
+    assert f.data == payload
+    assert f.type == b"TEXT" and f.creator == b"ttxt"
+
+
+def test_archive_file_browses_a_superdisk(tmp_path):
+    # A SuperDisk! single-file container opens as a Filer listing whose
+    # entry keeps the name the container itself carries, and its data
+    # fork round-trips.
+    payload = b"auto-expanded payload"
+    name = b"Expanded"
+    head = bytearray(31)
+    struct.pack_into(">I", head, 0, len(payload))
+    struct.pack_into(">I", head, 4, len(payload))
+    head[12:16] = b"TEXT"
+    head[16:20] = b"ttxt"
+    head[30] = len(name)
+    head += name
+    if len(head) & 1:
+        head += b"\x00"
+    blob = bytes(head) + struct.pack(">H", 0x8000 | (len(payload) + 2)) + payload
+    (tmp_path / "Expansion.x").write_bytes(blob)
+
+    folder = archive_file(tmp_path / "Expansion.x")
+    assert isinstance(folder, ArchiveFolder)
+    assert folder.name == "Expansion.x"
+    entries = folder.files()
+    assert [f.name for f in entries] == ["Expanded"]
+    f = entries[0]
+    assert f.data == payload
+    assert f.type == b"TEXT" and f.creator == b"ttxt"
+
+
+def test_archive_file_refuses_a_private_file_without_its_password(tmp_path):
+    # Aladdin Private File keeps its name inside the encrypted record,
+    # and the Filer cannot ask for a password: browsing one says so
+    # rather than listing nothing or guessing at the contents.
+    import hashlib
+    from macextract._rc4 import rc4
+    from macextract.formats.pf import _crc32_raw
+
+    name = b"Secret"
+    payload = b"payload!!"
+    key = hashlib.md5(b"letmein").digest()[:5]
+    rec = (b"CSIT" + bytes([len(name)]) + name + bytes(255 - len(name))
+           + b"TEXT" + b"ttxt" + bytes(8) + bytes(16)
+           + struct.pack(">4I", len(payload), 0, 0, 0))
+    blob = (struct.pack(">4s5HI", b"CSIT", 2, 1, 1, 5, 0, 0)
+            + rc4(rec, key) + rc4(payload, key)
+            + struct.pack(">4sII", b"CSIT", _crc32_raw(payload), 0))
+    (tmp_path / "Secret.pf").write_bytes(blob)
+
+    with pytest.raises(ValueError, match="needs a password"):
+        archive_file(tmp_path / "Secret.pf")
 
 
 def test_open_application_reads_single_files(tmp_path):
@@ -931,3 +1232,160 @@ def test_a_control_panel_without_code_is_refused_by_name(tmp_path):
     disk = _write(tmp_path / "system.img", v.write(800 * 1024))
     with pytest.raises(ValueError, match="'Labels' is a control panel with no code of its own"):
         open_disks([disk], ["Labels"])
+
+
+def test_a_toast_image_opens_as_a_volume_and_reads_forks_on_demand(tmp_path):
+    # A .toast is a raw HFS CD image; the Filer opens it through the
+    # raw path. The volume lists from the catalog B-tree; a file's
+    # bytes are read the first time they are wanted, and the HFS
+    # catalog grades nothing, so a mangled body reads back mangled.
+    import macrt.macfile as mf
+    v = machfs.Volume()
+    v.name = "Toast CD"
+    f = machfs.File()
+    payload = b"toast-payload" * 200
+    f.data = bytearray(payload)
+    f.type, f.creator = b"TEXT", b"ttxt"
+    v["payload.bin"] = f
+    img = bytearray(v.write(800 * 1024))
+    at = img.find(b"toast-payload")
+    assert at > 0
+    img[at] ^= 0xFF                          # inside the file's extent
+    path = tmp_path / "Toast CD.toast"
+    path.write_bytes(bytes(img))
+    volume = mf.open_container(path)
+    assert volume.name == "Toast CD"
+    files = {m.name: m for m in volume_files(volume)}
+    payload_file = files["payload.bin"]
+    assert payload_file.sizes() == (len(payload), 0)
+    assert payload_file._node._read == {}    # the body stayed on the disc
+    assert payload_file.data[:13] != payload[:13]
+    assert "data" in payload_file._node._read
+
+
+def test_a_raw_hfs_image_lists_from_the_catalog_only(tmp_path):
+    # The same proof for the plain raw path: list with the file body
+    # mangled; the volume opens and lists fine, the body reads mangled.
+    import macrt.macfile as mf
+    v = machfs.Volume()
+    v.name = "Raw"
+    f = machfs.File()
+    f.data = bytearray(b"raw-payload" * 400)
+    f.type, f.creator = b"TEXT", b"ttxt"
+    v["hello.txt"] = f
+    img = bytearray(v.write(800 * 1024))
+    at = img.find(b"raw-payload")
+    assert at > 0
+    img[at] ^= 0xFF
+    path = tmp_path / "raw.hfs"
+    path.write_bytes(bytes(img))
+    volume = mf.open_container(path)
+    files = {m.name: m for m in volume_files(volume)}
+    hello = files["hello.txt"]
+    assert hello._node._read == {}
+    assert hello.data[:11] != b"raw-payload"
+
+# -- archive folders, one level at a time ------------------------------------
+
+
+def _zip_members(tmp_path):
+    """An ArchiveFolder over a zip with a member at the top, a member
+    inside a folder and a member two folders deep."""
+    import zipfile
+    with zipfile.ZipFile(tmp_path / "T.zip", "w") as z:
+        z.writestr("Top", b"top")
+        z.writestr("Docs/Letter", b"letter")
+        z.writestr("Docs/Deep/Note", b"note")
+    return archive_file(tmp_path / "T.zip")
+
+
+def test_list_folder_of_an_archive_lists_its_whole_membership(tmp_path):
+    folder = _zip_members(tmp_path)
+    assert {f.name for f in list_folder(folder)} == {"Top", "Docs/Letter", "Docs/Deep/Note"}
+
+
+def test_list_folder_of_an_archive_path_lists_that_level_with_the_prefix_stripped(tmp_path):
+    folder = _zip_members(tmp_path)
+    assert {f.name for f in list_folder(folder, ("Docs",))} == {"Letter", "Deep/Note"}
+    assert {f.name for f in list_folder(folder, ("Docs", "Deep"))} == {"Note"}
+
+
+def test_list_folder_of_an_archive_path_keeps_the_members_forks(tmp_path):
+    folder = _zip_members(tmp_path)
+    letter = next(f for f in list_folder(folder, ("Docs",)) if f.name == "Letter")
+    assert letter.data == b"letter"
+    note = next(f for f in list_folder(folder, ("Docs", "Deep")) if f.name == "Note")
+    assert note.data == b"note"
+
+
+def test_list_folder_of_an_archive_path_leaves_the_archives_entries_alone(tmp_path):
+    folder = _zip_members(tmp_path)
+    stripped = list_folder(folder, ("Docs",))
+    assert {f.name for f in folder.files()} == {"Top", "Docs/Letter", "Docs/Deep/Note"}
+    assert all(f not in folder.files() for f in stripped)
+
+
+def test_list_folder_of_an_archive_path_that_holds_nothing_lists_nothing(tmp_path):
+    folder = _zip_members(tmp_path)
+    assert list_folder(folder, ("Nope",)) == []
+    assert list_folder(folder, ("Docs", "Nope")) == []
+    assert list_folder(folder, ("Docs", "Letter")) == []
+
+
+def test_listing_a_host_folder_reads_no_fork_bytes(tmp_path):
+    (tmp_path / "Big.img").write_bytes(b"\x00" * 100000)
+    (tmp_path / "App").write_bytes(b"data fork bytes")
+    (tmp_path / "App.rsrc").write_bytes(FORK)      # the fork beside the app
+    files = {f.name: f for f in HostFolder(tmp_path).files()}
+    assert sorted(files) == ["App", "Big.img"]      # App.rsrc is the app's fork, not a row
+    for f in files.values():
+        assert f.forks_pending                       # nothing was read to list it
+    big = files["Big.img"]
+    assert big.sizes() == (100000, 0)
+    app = files["App"]
+    assert app.sizes() == (len(b"data fork bytes"), len(FORK))
+    assert app.data == b"data fork bytes"            # first touch reads it for real
+    assert app.rsrc == FORK
+    assert not app.forks_pending
+
+
+def test_listing_declares_macbinary_and_binhex_forks(tmp_path):
+    (tmp_path / "mbin.bin").write_bytes(macbinary("Real App", b"actual data", FORK))
+    (tmp_path / "bhx.hqx").write_bytes(binhex("Hex App", b"actual data", FORK))
+    files = {f.name: f for f in HostFolder(tmp_path).files()}
+    assert sorted(files) == ["Hex App", "Real App"]  # the names inside the containers
+    mbin, bhx = files["Real App"], files["Hex App"]
+    assert mbin.sizes() == (len(b"actual data"), len(FORK))
+    assert bhx.sizes() == (len(b"actual data"), len(FORK))
+    assert mbin.forks_pending and bhx.forks_pending
+    assert mbin.type == b"APPL" and bhx.type == b"APPL"
+    assert mbin.data == b"actual data"               # materialising matches the eager load
+    assert bhx.data == b"actual data"
+    assert mbin.rsrc == FORK and bhx.rsrc == FORK
+
+
+def test_listing_skips_a_damaged_binhex(tmp_path):
+    (tmp_path / "aaa_bad.hqx").write_bytes(
+        b"(This file must be converted with BinHex 4.0\r" + b'"' * 200)
+    (tmp_path / "zzz_good.hqx").write_bytes(binhex("Good", b"data", FORK))
+    assert [f.name for f in HostFolder(tmp_path).files()] == ["Good"]
+
+
+def test_the_kind_of_a_pending_disk_image_answers_from_windows(tmp_path):
+    (tmp_path / "Disk.img").write_bytes(hfs_image())
+    files = HostFolder(tmp_path).files()
+    assert len(files) == 1 and files[0].forks_pending
+    assert image_kind(files[0]) == "HFS disk image"
+
+
+def test_an_apple_single_lists_without_decoding(tmp_path):
+    (tmp_path / "Wrapped").write_bytes(
+        apple_single({1: b"the data fork", 2: FORK, 3: b"Wrapped",
+                      9: finder_info(b"APPL", b"TEST")}))
+    files = HostFolder(tmp_path).files()
+    assert len(files) == 1
+    assert files[0].forks_pending
+    assert files[0].sizes() == (len(b"the data fork"), len(FORK))
+    assert files[0].type == b"APPL"
+    assert files[0].data == b"the data fork"
+    assert files[0].rsrc == FORK
